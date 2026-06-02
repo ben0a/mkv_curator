@@ -1,4 +1,4 @@
-# mkv_curator v0.8 default config
+# mkv_curator v1.0 default config
 
 [paths]
 output_dir = "/Users/yourusername/output" # change it to whatever you want
@@ -10,6 +10,10 @@ sdr_encoder = "videotoolbox_8bit"   # videotoolbox_8bit | videotoolbox_10bit | l
 hdr_encoder = "videotoolbox_10bit"  # videotoolbox_10bit | libx265_10bit
 dovi_policy = "videotoolbox_10bit"  # videotoolbox_10bit | libx265_10bit | skip
 vt_quality = 60
+vt_quality_sdr_1080p = 70  # fallback to vt_quality if omitted
+vt_quality_sdr_4k = 60     # fallback to vt_quality if omitted
+vt_quality_hdr = 60        # fallback to vt_quality if omitted
+sdr_deband = "off"         # off | auto | on
 x265_preset = "slow"
 x265_crf_hdr = 20
 # force_encoder = "libx265_10bit"
@@ -17,20 +21,23 @@ x265_crf_hdr = 20
 [audio]
 keep_languages = ["fra", "eng"]
 mode = "stereo_plus_multichannel"
+vfq_policy = "exclude"   # exclude | allow | prefer_non_vfq
 
 [subtitles]
 keep_languages = ["fra", "eng"]
 mode = "forced_and_full"
 allow_sdh_fallback = false
+vfq_policy = "exclude"   # exclude | allow | prefer_non_vfq
 
 [behavior]
 recursive = false
-resume = false
+resume = false       # resume from last interrupted session using state file
 mp4_chapters = "drop"   # keep | drop
 map_metadata = false
 
 [report]
-console_style = "rich"  # rich | plain
+tui = true           # true for TUI dashboard (default), set to false or use --plain for legacy output
+console_style = "rich"  # rich | plain (used when TUI is off)
 write_json = true
 write_jsonl = true
 report_filename = "mkv_curator_report.json"
