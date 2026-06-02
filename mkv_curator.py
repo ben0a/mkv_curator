@@ -201,6 +201,13 @@ def is_vfq(stream: Dict[str, Any]) -> bool:
     return any(x in norm(title_blob(stream)) for x in ["vfq", "québec", "quebec", "fr-ca", "canadian french"])
 
 
+def sanitize_vfq_policy(v: Any) -> str:
+    policy = norm(str(v or "exclude"))
+    if policy not in {"exclude", "allow", "prefer_non_vfq"}:
+        return "exclude"
+    return policy
+
+
 def is_text_subtitle(stream: Dict[str, Any]) -> bool:
     return norm(stream.get("codec_name")) in TEXT_SUB_CODECS
 
@@ -321,21 +328,38 @@ def build_plan(meta: Dict[str, Any], eff: Dict[str, Any]) -> Dict[str, Any]:
             continue
         kept_sub_candidates.append(s)
 
-    fr_audio = [s for s in audios if allowed_lang(s, eff["keep_audio_langs"]) and stream_lang_code(s) == "fra" and not is_descriptive(s) and not is_vfq(s)]
+    audio_vfq_policy = eff.get("audio_vfq_policy", "exclude")
+    sub_vfq_policy = eff.get("sub_vfq_policy", "exclude")
+
+    fr_audio_all = [s for s in audios if allowed_lang(s, eff["keep_audio_langs"]) and stream_lang_code(s) == "fra" and not is_descriptive(s)]
+    if audio_vfq_policy == "exclude":
+        fr_audio = [s for s in fr_audio_all if not is_vfq(s)]
+    elif audio_vfq_policy == "prefer_non_vfq":
+        non_vfq = [s for s in fr_audio_all if not is_vfq(s)]
+        fr_audio = non_vfq if non_vfq else fr_audio_all
+    else:
+        fr_audio = fr_audio_all
     en_audio = [s for s in audios if allowed_lang(s, eff["keep_audio_langs"]) and stream_lang_code(s) == "eng" and not is_descriptive(s) and not is_vfq(s)]
     rejected_audio = []
     for s in audios:
         if is_descriptive(s):
             rejected_audio.append((s, "descriptive audio excluded"))
-        elif is_vfq(s):
+        elif is_vfq(s) and audio_vfq_policy == "exclude":
             rejected_audio.append((s, "VFQ/Quebec track excluded"))
         elif not allowed_lang(s, eff["keep_audio_langs"]):
             rejected_audio.append((s, "language not allowed"))
 
-    fr_sub_candidates = [s for s in kept_sub_candidates if allowed_lang(s, eff["keep_sub_langs"]) and stream_lang_code(s) == "fra" and not is_vfq(s)]
+    fr_sub_all = [s for s in kept_sub_candidates if allowed_lang(s, eff["keep_sub_langs"]) and stream_lang_code(s) == "fra"]
+    if sub_vfq_policy == "exclude":
+        fr_sub_candidates = [s for s in fr_sub_all if not is_vfq(s)]
+    elif sub_vfq_policy == "prefer_non_vfq":
+        non_vfq = [s for s in fr_sub_all if not is_vfq(s)]
+        fr_sub_candidates = non_vfq if non_vfq else fr_sub_all
+    else:
+        fr_sub_candidates = fr_sub_all
     en_sub_candidates = [s for s in kept_sub_candidates if allowed_lang(s, eff["keep_sub_langs"]) and stream_lang_code(s) == "eng" and not is_vfq(s)]
     for s in kept_sub_candidates:
-        if is_vfq(s):
+        if is_vfq(s) and sub_vfq_policy == "exclude":
             excluded_subs.append((s, "VFQ/Quebec subtitle excluded"))
         elif not allowed_lang(s, eff["keep_sub_langs"]):
             excluded_subs.append((s, "subtitle language not allowed"))
@@ -359,6 +383,8 @@ def build_plan(meta: Dict[str, Any], eff: Dict[str, Any]) -> Dict[str, Any]:
         "subs": {"fra": select_subs(fr_sub_candidates, eff["subtitle_mode"], eff["allow_sdh_fallback"]), "eng": select_subs(en_sub_candidates, eff["subtitle_mode"], eff["allow_sdh_fallback"])},
         "excluded_audio": rejected_audio,
         "excluded_subs": excluded_subs,
+        "audio_vfq_policy": audio_vfq_policy,
+        "sub_vfq_policy": sub_vfq_policy,
     }
 
 
@@ -435,12 +461,13 @@ def update_file_state(path: Path, src: Path, dst: Path, status: str, extra: Opti
 
 def build_video_args(plan: Dict[str, Any], eff: Dict[str, Any]) -> List[str]:
     encoder = plan["encoder_key"]
+    vt_quality = plan.get("vt_quality", eff["vt_quality"])
     if encoder == "skip":
         raise RuntimeError("skip encoder should not build video args")
     if encoder == "videotoolbox_8bit":
-        return ["-c:v", "hevc_videotoolbox", "-profile:v", "main", "-pix_fmt", "yuv420p", "-tag:v", "hvc1", "-allow_sw", "1", "-q:v", str(eff["vt_quality"]), "-movflags", "+faststart", "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709"]
+        return ["-c:v", "hevc_videotoolbox", "-profile:v", "main", "-pix_fmt", "yuv420p", "-tag:v", "hvc1", "-allow_sw", "1", "-q:v", str(vt_quality), "-movflags", "+faststart", "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709"]
     if encoder == "videotoolbox_10bit":
-        return ["-c:v", "hevc_videotoolbox", "-profile:v", "main10", "-pix_fmt", "p010le", "-tag:v", "hvc1", "-allow_sw", "1", "-q:v", str(eff["vt_quality"]), "-movflags", "+faststart", "-color_primaries", "bt2020", "-color_trc", "smpte2084", "-colorspace", "bt2020nc"]
+        return ["-c:v", "hevc_videotoolbox", "-profile:v", "main10", "-pix_fmt", "p010le", "-tag:v", "hvc1", "-allow_sw", "1", "-q:v", str(vt_quality), "-movflags", "+faststart", "-color_primaries", "bt2020", "-color_trc", "smpte2084", "-colorspace", "bt2020nc"]
     if encoder == "libx265_10bit":
         params = "repeat-headers=1:hdr10=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc"
         return ["-c:v", "libx265", "-preset", eff["x265_preset"], "-crf", str(eff["x265_crf_hdr"]), "-pix_fmt", "yuv420p10le", "-tag:v", "hvc1", "-movflags", "+faststart", "-x265-params", params, "-color_primaries", "bt2020", "-color_trc", "smpte2084", "-colorspace", "bt2020nc"]
@@ -485,6 +512,8 @@ def build_cmd(ffmpeg_bin: str, src: Path, dst: Path, plan: Dict[str, Any], audio
             cmd += [f"-metadata:s:s:{out_s}", f"title={sub_title(lang, is_forced(s), is_hi(s))}"]
             cmd += [f"-disposition:s:{out_s}", "default+forced" if is_forced(s) else "0"]
             out_s += 1
+    if plan.get("apply_sdr_deband"):
+        cmd += ["-vf", "deband=1thr=0.02:2thr=0.02:3thr=0.02:range=16"]
     cmd += build_video_args(plan, eff)
     cmd += ["-f", "mp4", str(dst)]
     return cmd
@@ -511,8 +540,48 @@ def report_lines(src: Path, dst: Path, plan: Dict[str, Any], eff: Dict[str, Any]
         lines.append("  Excluded subtitles:")
         for s, why in plan['excluded_subs']:
             lines.append(f"    - stream {s['index']} | {s.get('codec_name')} | {tags_of(s).get('title','')} | {why}")
+    lines.append(
+        f"  Quality policy: vt_quality={plan.get('vt_quality', eff['vt_quality'])} "
+        f"(profile={plan.get('vt_quality_profile', 'legacy')}) | "
+        f"sdr_deband={plan.get('sdr_deband_applied', 'off')}"
+    )
+    lines.append(
+        f"  VFQ policy: audio={plan.get('audio_vfq_policy', 'exclude')} | "
+        f"subtitles={plan.get('sub_vfq_policy', 'exclude')}"
+    )
     lines.append(f"  Effective config: sdr_encoder={eff['sdr_encoder']} hdr_encoder={eff['hdr_encoder']} dovi_policy={eff['dovi_policy']} vt_quality={eff['vt_quality']} x265_preset={eff['x265_preset']} x265_crf_hdr={eff['x265_crf_hdr']} mp4_chapters={eff['mp4_chapters']}")
     return lines
+
+
+def apply_quality_policy(plan: Dict[str, Any], eff: Dict[str, Any]) -> Dict[str, Any]:
+    plan = dict(plan)
+    classification = plan.get("classification", "")
+    encoder = plan.get("encoder_key", "")
+    if encoder in {"videotoolbox_8bit", "videotoolbox_10bit"}:
+        if classification == "sdr_1080p":
+            plan["vt_quality"] = eff.get("vt_quality_sdr_1080p", eff["vt_quality"])
+            plan["vt_quality_profile"] = "sdr_1080p"
+        elif classification == "sdr_4k":
+            plan["vt_quality"] = eff.get("vt_quality_sdr_4k", eff["vt_quality"])
+            plan["vt_quality_profile"] = "sdr_4k"
+        else:
+            plan["vt_quality"] = eff.get("vt_quality_hdr", eff["vt_quality"])
+            plan["vt_quality_profile"] = "hdr"
+    else:
+        plan["vt_quality"] = eff["vt_quality"]
+        plan["vt_quality_profile"] = "legacy"
+
+    deband_mode = norm(eff.get("sdr_deband", "off"))
+    apply_deband = False
+    if encoder == "videotoolbox_8bit" and classification in {"sdr_1080p", "sdr_4k"}:
+        if deband_mode == "on":
+            apply_deband = True
+        elif deband_mode == "auto":
+            is_web_h264 = norm(plan.get("video", {}).get("codec_name")) == "h264"
+            apply_deband = is_web_h264
+    plan["apply_sdr_deband"] = apply_deband
+    plan["sdr_deband_applied"] = "on" if apply_deband else "off"
+    return plan
 
 
 def parse_progress_line(line: str, progress: ConversionProgress) -> None:
@@ -591,8 +660,11 @@ def convert_one(src: Path, dst: Path, eff: Dict[str, Any], audio_codec: str,
             meta = ffprobe_json(eff["ffprobe_bin"], src)
         if plan is None:
             plan = build_plan(meta, eff)
+        plan = apply_quality_policy(plan, eff)
         row.update({"classification": plan["classification"], "encoder_key": plan["encoder_key"],
-                     "has_dovi": plan["has_dovi"], "is_hdr": plan["is_hdr"]})
+                     "has_dovi": plan["has_dovi"], "is_hdr": plan["is_hdr"],
+                     "vt_quality": plan.get("vt_quality"), "vt_quality_profile": plan.get("vt_quality_profile"),
+                     "sdr_deband": plan.get("sdr_deband_applied", "off")})
 
         if plan["encoder_key"] == "skip":
             row.update({"status": FileState.SKIPPED_DOVI, "warning": "DOVI file skipped by policy"})
@@ -738,6 +810,12 @@ def effective_settings(args, cfg: Dict[str, Any]) -> Dict[str, Any]:
     recursive = args.recursive or as_bool(cfg_get(cfg, "behavior", "recursive", False))
     resume = args.resume or as_bool(cfg_get(cfg, "behavior", "resume", False))
     vt_quality = args.vt_quality if args.vt_quality is not None else int(cfg_get(cfg, "video", "vt_quality", 60))
+    vt_quality_sdr_1080p = int(cfg_get(cfg, "video", "vt_quality_sdr_1080p", vt_quality))
+    vt_quality_sdr_4k = int(cfg_get(cfg, "video", "vt_quality_sdr_4k", vt_quality))
+    vt_quality_hdr = int(cfg_get(cfg, "video", "vt_quality_hdr", vt_quality))
+    sdr_deband = norm(cfg_get(cfg, "video", "sdr_deband", "off")) or "off"
+    if sdr_deband not in {"off", "auto", "on"}:
+        sdr_deband = "off"
     x265_preset = args.x265_preset if args.x265_preset is not None else cfg_get(cfg, "video", "x265_preset", "slow")
     x265_crf_hdr = args.x265_crf_hdr if args.x265_crf_hdr is not None else int(cfg_get(cfg, "video", "x265_crf_hdr", 20))
     sdr_encoder = args.sdr_encoder if args.sdr_encoder is not None else cfg_get(cfg, "video", "sdr_encoder", "videotoolbox_8bit")
@@ -748,6 +826,14 @@ def effective_settings(args, cfg: Dict[str, Any]) -> Dict[str, Any]:
     subtitle_mode = args.subtitle_mode if args.subtitle_mode is not None else cfg_get(cfg, "subtitles", "mode", "forced_and_full")
     keep_audio_langs = as_list(args.keep_audio_langs if args.keep_audio_langs is not None else cfg_get(cfg, "audio", "keep_languages", ["fra", "eng"]), ["fra", "eng"])
     keep_sub_langs = as_list(args.keep_sub_langs if args.keep_sub_langs is not None else cfg_get(cfg, "subtitles", "keep_languages", ["fra", "eng"]), ["fra", "eng"])
+    audio_vfq_policy = sanitize_vfq_policy(cfg_get(cfg, "audio", "vfq_policy", "exclude"))
+    sub_vfq_policy = sanitize_vfq_policy(cfg_get(cfg, "subtitles", "vfq_policy", "exclude"))
+    keep_audio_norm = {norm(x) for x in keep_audio_langs}
+    keep_sub_norm = {norm(x) for x in keep_sub_langs}
+    if "vfq" in keep_audio_norm and audio_vfq_policy == "exclude":
+        audio_vfq_policy = "prefer_non_vfq"
+    if "vfq" in keep_sub_norm and sub_vfq_policy == "exclude":
+        sub_vfq_policy = "prefer_non_vfq"
     allow_sdh_fallback = args.allow_sdh_fallback or as_bool(cfg_get(cfg, "subtitles", "allow_sdh_fallback", False))
     console_style = args.console_style if args.console_style is not None else cfg_get(cfg, "report", "console_style", "rich")
     write_json = as_bool(args.write_json if args.write_json is not None else cfg_get(cfg, "report", "write_json", True), True)
@@ -756,7 +842,7 @@ def effective_settings(args, cfg: Dict[str, Any]) -> Dict[str, Any]:
     mp4_chapters = args.mp4_chapters if args.mp4_chapters is not None else cfg_get(cfg, "behavior", "mp4_chapters", "drop")
     map_metadata = as_bool(args.map_metadata if args.map_metadata is not None else cfg_get(cfg, "behavior", "map_metadata", False), False)
     use_tui = not args.plain and as_bool(cfg_get(cfg, "report", "tui", True), True)
-    return {"output_dir": output_dir, "ffmpeg_bin": ffmpeg_bin, "ffprobe_bin": ffprobe_bin, "recursive": recursive, "resume": resume, "dry_run": args.dry_run, "vt_quality": vt_quality, "x265_preset": x265_preset, "x265_crf_hdr": x265_crf_hdr, "sdr_encoder": sdr_encoder, "hdr_encoder": hdr_encoder, "dovi_policy": dovi_policy, "force_encoder": force_encoder, "audio_mode": audio_mode, "subtitle_mode": subtitle_mode, "keep_audio_langs": keep_audio_langs, "keep_sub_langs": keep_sub_langs, "allow_sdh_fallback": allow_sdh_fallback, "console_style": console_style, "write_json": write_json, "write_jsonl": write_jsonl, "report_filename": report_filename, "mp4_chapters": mp4_chapters, "map_metadata": map_metadata, "use_tui": use_tui}
+    return {"output_dir": output_dir, "ffmpeg_bin": ffmpeg_bin, "ffprobe_bin": ffprobe_bin, "recursive": recursive, "resume": resume, "dry_run": args.dry_run, "vt_quality": vt_quality, "vt_quality_sdr_1080p": vt_quality_sdr_1080p, "vt_quality_sdr_4k": vt_quality_sdr_4k, "vt_quality_hdr": vt_quality_hdr, "sdr_deband": sdr_deband, "x265_preset": x265_preset, "x265_crf_hdr": x265_crf_hdr, "sdr_encoder": sdr_encoder, "hdr_encoder": hdr_encoder, "dovi_policy": dovi_policy, "force_encoder": force_encoder, "audio_mode": audio_mode, "subtitle_mode": subtitle_mode, "keep_audio_langs": keep_audio_langs, "keep_sub_langs": keep_sub_langs, "audio_vfq_policy": audio_vfq_policy, "sub_vfq_policy": sub_vfq_policy, "allow_sdh_fallback": allow_sdh_fallback, "console_style": console_style, "write_json": write_json, "write_jsonl": write_jsonl, "report_filename": report_filename, "mp4_chapters": mp4_chapters, "map_metadata": map_metadata, "use_tui": use_tui}
 
 
 def print_effective_config(eff: Dict[str, Any], config_path: Path) -> None:
@@ -838,7 +924,7 @@ def _make_tui_app():
     App, ComposeResult, Binding, Container, Footer, Header, Label, ProgressBarTui, Static, RichLog = _load_textual()
 
     CSS_CODE = """
-    Screen {
+    #main-layout {
         layout: grid;
         grid-size: 2;
         grid-columns: 35% 65%;
@@ -847,13 +933,23 @@ def _make_tui_app():
     #left-panel {
         border: solid green;
         padding: 1;
-        background: $surface;
     }
 
     #right-panel {
         border: solid blue;
         padding: 1;
-        background: $surface;
+    }
+
+    #dryrun-recap-view {
+        width: 100%;
+        height: 100%;
+        overflow-y: scroll;
+        padding: 1;
+        border: double cyan;
+    }
+
+    #dryrun-recap-view:focus {
+        border: double magenta;
     }
 
     #queue-banner {
@@ -872,33 +968,25 @@ def _make_tui_app():
         margin-bottom: 1;
     }
 
-    #progress-section {
-        height: auto;
-        margin-bottom: 1;
-    }
-
-    #metrics-section {
+    #progress-section, #metrics-section, #detail-section {
         height: auto;
         margin-bottom: 1;
     }
 
     #detail-section {
-        height: auto;
         border-top: solid $accent;
         padding-top: 1;
     }
 
     ProgressBar {
         height: 3;
-        border: blank;
     }
 
     .file-done { color: green; }
     .file-failed { color: red; }
     .file-paused { color: yellow; text-style: bold; }
     .file-running { color: cyan; text-style: bold; }
-    .file-pending { color: $text-muted; }
-    .file-planned { color: $text-muted; }
+    .file-pending, .file-planned { color: $text-muted; }
 
     #pause-overlay {
         display: none;
@@ -915,7 +1003,7 @@ def _make_tui_app():
 
     class _CuratorTui(App[None]):
         BINDINGS = [
-            Binding("q", "quit", "Quit batch"),
+            Binding("q", "quit", "Quit"),
             Binding("space", "pause_resume", "Pause / Resume"),
             Binding("r", "restart_file", "Restart current file"),
             Binding("up", "select_up", "↑ File", show=False),
@@ -952,35 +1040,43 @@ def _make_tui_app():
 
         def compose(self) -> ComposeResult:
             yield Header()
-            with Container(id="left-panel"):
-                yield Label("  FILES TO PROCESS", id="left-title")
-                with Container(id="file-list"):
-                    pass
-                yield Label("", id="queue-banner", classes="file-pending")
-            with Container(id="right-panel"):
-                yield Label("  PAUSED — press Space to resume", id="pause-overlay")
-                yield Static("", id="stats-header")
-                with Container(id="progress-section"):
-                    yield ProgressBarTui(total=100, show_eta=True)
-                with Container(id="metrics-section"):
-                    yield Label("", id="metric-fps")
-                    yield Label("", id="metric-speed")
-                    yield Label("", id="metric-bitrate")
-                with Container(id="detail-section"):
-                    yield Static("", id="detail-classification")
+            if self.eff.get("dry_run"):
+                s = Static("Analyzing files...", id="dryrun-recap-view")
+                s.can_focus = True
+                yield s
+            else:
+                with Container(id="main-layout"):
+                    with Container(id="left-panel"):
+                        yield Label("  FILES TO PROCESS", id="left-title")
+                        with Container(id="file-list"):
+                            pass
+                        yield Label("", id="queue-banner", classes="file-pending")
+                    with Container(id="right-panel"):
+                        yield Label("  PAUSED — press Space to resume", id="pause-overlay")
+                        yield Static("", id="stats-header")
+                        with Container(id="progress-section"):
+                            yield ProgressBarTui(total=100, show_eta=True)
+                        with Container(id="metrics-section"):
+                            yield Label("", id="metric-fps")
+                            yield Label("", id="metric-speed")
+                            yield Label("", id="metric-bitrate")
+                        with Container(id="detail-section"):
+                            yield Static("", id="detail-classification")
             yield Footer()
 
         def on_mount(self) -> None:
             self.build_queue()
-            self.query_one("#left-panel").styles.height = "100%"
-            self.query_one("#right-panel").styles.height = "100%"
             if self.eff.get("dry_run"):
-                self.query_one("#progress-section").display = False
-                self.query_one("#metrics-section").display = False
-                self.query_one("#detail-classification").update(
-                    "  ↑/↓ to browse files")
+                self.add_class("dryrun-mode")
+                # Immediate population of recap with PENDING status
+                self._on_file_planned(-1)
             self._start_file_watcher()
             self._run_worker_thread()
+
+
+
+
+
 
         def _start_file_watcher(self) -> None:
             t = threading.Thread(target=self._poll_new_files, daemon=True)
@@ -1008,7 +1104,29 @@ def _make_tui_app():
             if dst.exists():
                 entry.status = FileState.SKIPPED_EXISTS
             self.queue.append(entry)
+            self._clamp_indices()
             self._render_file_list()
+
+        def _clamp_indices(self) -> None:
+            if not self.queue:
+                self.selected_idx = 0
+                self.current_idx = -1
+                return
+            max_idx = len(self.queue) - 1
+            self.selected_idx = max(0, min(self.selected_idx, max_idx))
+            self.current_idx = max(-1, min(self.current_idx, max_idx))
+
+        def _target_idx(self) -> int:
+            self._clamp_indices()
+            if not self.queue:
+                return -1
+            is_dry_run = self.eff.get("dry_run")
+            if is_dry_run or self.manual_selection:
+                return self.selected_idx
+            if self.current_idx >= 0:
+                self.selected_idx = self.current_idx
+                return self.current_idx
+            return self.selected_idx
 
         def build_queue(self) -> None:
             for src in self.files_init:
@@ -1054,7 +1172,7 @@ def _make_tui_app():
                 if self.eff.get("dry_run"):
                     try:
                         meta = ffprobe_json(self.eff["ffprobe_bin"], entry.src)
-                        plan = build_plan(meta, self.eff)
+                        plan = apply_quality_policy(build_plan(meta, self.eff), self.eff)
                         entry.classification = plan.get("classification", "?")
                         entry.encoder_key = plan.get("encoder_key", "?")
                         entry.has_dovi = plan.get("has_dovi", False)
@@ -1072,7 +1190,7 @@ def _make_tui_app():
                 # Run ffprobe in worker thread to avoid blocking the UI
                 try:
                     meta = ffprobe_json(self.eff["ffprobe_bin"], entry.src)
-                    plan = build_plan(meta, self.eff)
+                    plan = apply_quality_policy(build_plan(meta, self.eff), self.eff)
                     video_stream = plan.get("video", {})
                     fps_str = video_stream.get("r_frame_rate", "25/1")
                     if "/" in fps_str:
@@ -1124,6 +1242,8 @@ def _make_tui_app():
             self.call_from_thread(self._on_batch_done)
 
         def _on_file_running(self, idx: int, plan: Optional[dict], total_frames: int, total_duration_sec: float) -> None:
+            if self.eff.get("dry_run"):
+                return
             entry = self.queue[idx]
             if plan:
                 entry.classification = plan.get("classification", "")
@@ -1132,36 +1252,46 @@ def _make_tui_app():
                 entry.is_hdr = plan.get("is_hdr", False)
             self.total_frames = max(1, total_frames)
             self.total_duration_sec = total_duration_sec
-            if not self.eff.get("dry_run") and not self.manual_selection:
+            self.current_idx = idx
+            if not self.manual_selection:
                 self.selected_idx = idx
+            self._clamp_indices()
             entry.status = FileState.RUNNING
             self.progress = ConversionProgress()
             self._set_detail(entry)
             self._render_file_list()
 
         def _on_progress_update(self, idx: int, prog: ConversionProgress) -> None:
+            if self.eff.get("dry_run"):
+                return
             pct = progress_pct(prog, self.total_frames) if self.total_frames else 0.0
-            bar = self.query_one(ProgressBarTui)
-            bar.update(total=max(self.total_frames, 1), progress=prog.frame)
+            try:
+                bar = self.query_one(ProgressBarTui)
+                bar.update(total=max(self.total_frames, 1), progress=prog.frame)
 
-            self.query_one("#metric-fps").update(
-                f"    FPS: {prog.fps:.1f}  |  Speed: {prog.speed:.2f}x")
-            self.query_one("#metric-speed").update(
-                f"    Bitrate: {prog.bitrate_kbps:.0f} kbps  |  "
-                f"Frames: {prog.frame}")
+                self.query_one("#metric-fps").update(
+                    f"    FPS: {prog.fps:.1f}  |  Speed: {prog.speed:.2f}x")
+                self.query_one("#metric-speed").update(
+                    f"    Bitrate: {prog.bitrate_kbps:.0f} kbps  |  "
+                    f"Frames: {prog.frame}")
 
-            entry = self.queue[idx] if 0 <= idx < len(self.queue) else None
-            if entry and hasattr(entry, "_start_time"):
-                base = Path(entry.src).name.rsplit(".", 1)[0]
-                elapsed = time.time() - entry._start_time
-                eta = estimate_total_time(elapsed, prog, self.total_duration_sec)
-                self.query_one("#stats-header").update(
-                    f"  {base}\n"
-                    f"  Elapsed: {format_time(elapsed)}  |  ETA: {eta}")
+                entry = self.queue[idx] if 0 <= idx < len(self.queue) else None
+                if entry and hasattr(entry, "_start_time"):
+                    base = Path(entry.src).name.rsplit(".", 1)[0]
+                    elapsed = time.time() - entry._start_time
+                    eta = estimate_total_time(elapsed, prog, self.total_duration_sec)
+                    self.query_one("#stats-header").update(
+                        f"  {base}\n"
+                        f"  Elapsed: {format_time(elapsed)}  |  ETA: {eta}")
+            except Exception:
+                pass
 
         def _on_file_done(self, idx: int) -> None:
+            if self.eff.get("dry_run"):
+                self._on_file_planned(idx)
+                return
+            
             entry = self.queue[idx]
-            self._render_file_list()
 
             if not INTERRUPTED:
                 self.current_idx = -1
@@ -1169,6 +1299,8 @@ def _make_tui_app():
                     self._set_done(entry)
                 elif entry.status == FileState.FAILED:
                     self._set_failed(entry)
+            self._clamp_indices()
+            self._render_file_list()
 
         def _on_batch_done(self) -> None:
             results = []
@@ -1192,39 +1324,29 @@ def _make_tui_app():
             done = sum(1 for e in self.queue if e.status == FileState.DONE)
             failed = sum(1 for e in self.queue if e.status == FileState.FAILED)
             skipped = sum(1 for e in self.queue if e.status.startswith("skipped"))
-            planned = sum(1 for e in self.queue if e.status == "planned")
-            skipped_planned = sum(1 for e in self.queue if e.status in (FileState.SKIPPED_EXISTS, FileState.SKIPPED_DOVI))
             total = len(self.queue)
-            banner = self.query_one("#queue-banner")
 
             if is_dry_run:
-                analysed = planned + skipped_planned
-                dovi_total = sum(1 for e in self.queue if e.has_dovi)
-                banner.update(f"  {analysed}/{total} files analysed  |  DRY-RUN COMPLETE")
-                banner.classes = "file-done"
-                msg = "  DRY-RUN COMPLETE\n  JSON reports written. ↑/↓ to browse files."
-                if dovi_total:
-                    msg = f"  DRY-RUN COMPLETE — {dovi_total} DOVI files\n  JSON reports written. Re-run without --dry-run to convert."
-                self.query_one("#stats-header").update(msg)
-            elif failed:
-                banner.update(f"  {done}/{total} done  |  {failed} failed  |  {skipped} skipped")
-                banner.classes = "file-failed"
+                # Update recap one last time to show "COMPLETE"
+                self._on_file_planned(-1)
             else:
-                banner.update(f"  {done}/{total} done  |  {skipped} skipped")
-                banner.classes = "file-done"
-
-            if not is_dry_run:
-                self.query_one("#stats-header").update("  BATCH COMPLETE")
+                try:
+                    banner = self.query_one("#queue-banner")
+                    if failed:
+                        banner.update(f"  {done}/{total} done  |  {failed} failed  |  {skipped} skipped")
+                        banner.classes = "file-failed"
+                    else:
+                        banner.update(f"  {done}/{total} done  |  {skipped} skipped")
+                        banner.classes = "file-done"
+                    self.query_one("#stats-header").update("  BATCH COMPLETE")
+                except Exception:
+                    pass
 
         def _render_file_list(self) -> None:
+            if self.eff.get("dry_run"):
+                return
             widgets = []
-            is_dry_run = self.eff.get("dry_run")
-            if self.queue:
-                self.selected_idx = max(0, min(self.selected_idx, len(self.queue) - 1))
-            if is_dry_run or self.manual_selection:
-                highlighted = self.selected_idx
-            else:
-                highlighted = self.current_idx if self.current_idx >= 0 else self.selected_idx
+            highlighted = self._target_idx()
             for i, entry in enumerate(self.queue):
                 status_icon = {
                     FileState.PENDING: "•  ",
@@ -1265,10 +1387,15 @@ def _make_tui_app():
                 fl.mount(w)
 
             if widgets and 0 <= highlighted < len(widgets):
-                try:
-                    fl.scroll_to_widget(widgets[highlighted], animate=False)
-                except Exception:
-                    pass
+                widget = widgets[highlighted]
+
+                def _scroll_follow() -> None:
+                    try:
+                        fl.scroll_to_widget(widget, animate=False)
+                    except Exception:
+                        pass
+
+                self.call_after_refresh(_scroll_follow)
 
             banner = self.query_one("#queue-banner")
             if failed:
@@ -1279,52 +1406,75 @@ def _make_tui_app():
                 banner.classes = "file-done"
 
         def _set_detail(self, entry: _QueueEntry) -> None:
+            if self.eff.get("dry_run"):
+                return
             base = Path(entry.src).name.rsplit(".", 1)[0]
             entry._start_time = time.time()
 
-            self.query_one("#stats-header").update(
-                f"  {base}\n"
-                f"  Elapsed: --:--  |  ETA: ?")
+            try:
+                self.query_one("#stats-header").update(
+                    f"  {base}\n"
+                    f"  Elapsed: --:--  |  ETA: ?")
 
-            self.query_one("#detail-classification").update(
-                f"  Class: {entry.classification or '?'}\n"
-                f"  Encoder: {entry.encoder_key or '?'}")
+                self.query_one("#detail-classification").update(
+                    f"  Class: {entry.classification or '?'}\n"
+                    f"  Encoder: {entry.encoder_key or '?'}")
 
-            bar = self.query_one(ProgressBarTui)
-            bar.update(total=1, progress=0)
+                bar = self.query_one(ProgressBarTui)
+                bar.update(total=1, progress=0)
+            except Exception:
+                pass
 
         def _set_done(self, entry: _QueueEntry) -> None:
+            if self.eff.get("dry_run"):
+                return
             base = Path(entry.src).name.rsplit(".", 1)[0]
-            self.query_one("#stats-header").update(
-                f"  ✓ {base}\n"
-                f"  Completed in {format_time(entry.elapsed_sec)}")
+            try:
+                self.query_one("#stats-header").update(
+                    f"  ✓ {base}\n"
+                    f"  Completed in {format_time(entry.elapsed_sec)}")
+            except Exception:
+                pass
 
         def _set_failed(self, entry: _QueueEntry) -> None:
+            if self.eff.get("dry_run"):
+                return
             base = Path(entry.src).name.rsplit(".", 1)[0]
             err = (entry.error or "")[:80]
-            self.query_one("#stats-header").update(
-                f"  ✗ {base}\n"
-                f"  Failed: {err}")
+            try:
+                self.query_one("#stats-header").update(
+                    f"  ✗ {base}\n"
+                    f"  Failed: {err}")
+            except Exception:
+                pass
 
         def _on_file_planned(self, idx: int) -> None:
-            total = len(self.queue)
-            done = sum(1 for e in self.queue if e.status in ("planned", FileState.SKIPPED_EXISTS))
+            if not self.eff.get("dry_run"):
+                return
 
+            total = len(self.queue)
+            
+            # 1. Build Grouped Summary
             strategies: Dict[str, int] = {}
             dovi_count = 0
+            analysed_count = 0
             for e in self.queue:
                 if e.status == "planned":
+                    analysed_count += 1
                     cls = e.classification or "?"
                     strategies[cls] = strategies.get(cls, 0) + 1
                     if e.has_dovi:
                         dovi_count += 1
+                elif e.status in (FileState.SKIPPED_EXISTS, FileState.SKIPPED_DOVI):
+                    analysed_count += 1
 
-            lines = [
-                "  DRY-RUN MODE — re-run without --dry-run to convert",
-                f"  {'─' * 48}",
-                f"  Files found: {total}",
-            ]
-
+            # 2. Build the Document
+            doc = []
+            doc.append("[bold cyan]DRY-RUN RECAP — ANALYSIS IN PROGRESS[/]" if analysed_count < total else "[bold green]DRY-RUN RECAP — ANALYSIS COMPLETE[/]")
+            doc.append(f"Found {total} files. Analyzed: {analysed_count}/{total}.")
+            doc.append("=" * 60)
+            
+            doc.append("[bold underline]1. GROUPED SUMMARY (Analysed files only)[/]")
             strat_labels = {
                 "sdr_1080p":    "SDR 1080p     → HEVC 8-bit",
                 "sdr_4k":       "SDR 4K        → HEVC 8-bit",
@@ -1333,49 +1483,72 @@ def _make_tui_app():
                 "hdr_4k_dovi":  "HDR 4K DOVI   → policy",
                 "hdr_hd_dovi":  "HDR HD DOVI   → policy",
             }
-
+            has_summary = False
             for cls, label in strat_labels.items():
                 if strategies.get(cls):
-                    lines.append(f"  {label}: {strategies[cls]}")
-
+                    doc.append(f"  • {label}: {strategies[cls]}")
+                    has_summary = True
             if strategies.get("?"):
-                lines.append(f"  Unknown (probe failed): {strategies['?']}")
-
+                doc.append(f"  • Unknown (probe failed): {strategies['?']}")
+                has_summary = True
             if dovi_count:
-                lines.append(f"  Dolby Vision files: {dovi_count}")
+                doc.append(f"  • Dolby Vision files identified: {dovi_count}")
+                has_summary = True
+            
+            if not has_summary:
+                doc.append("  (Waiting for first file analysis...)")
+            
+            doc.append("")
+            doc.append("[bold underline]2. FULL FILE LIST & PLANNED ACTIONS[/]")
+            doc.append("-" * 60)
 
-            self.query_one("#stats-header").update("\n".join(lines))
-            self.selected_idx = min(self.selected_idx, len(self.queue) - 1)
-            self._render_file_list()
-            self._show_dryrun_detail()
+            for e in self.queue:
+                base = Path(e.src).name
+                
+                if e.status == "planned":
+                    doc.append(f"[green]ANALYZED:[/] {base}")
+                    doc.append(f"  [cyan]Source:[/] class={e.classification} | DOVI={'Yes' if e.has_dovi else 'No'} | HDR={'Yes' if e.is_hdr else 'No'}")
+                    doc.append(f"  [cyan]Plan:[/]   encoder={e.encoder_key} | vt_quality={e.vt_quality} ({e.vt_quality_profile}) | deband={e.sdr_deband}")
+                    doc.append(f"  [cyan]Output:[/] {Path(e.dst).name}")
+                elif e.status == FileState.SKIPPED_EXISTS:
+                    doc.append(f"[yellow]EXISTS:[/]   {base}")
+                    doc.append("  [yellow]SKIP:[/]   Output already exists at destination.")
+                elif e.status == FileState.SKIPPED_DOVI:
+                    doc.append(f"[yellow]SKIPPED:[/]  {base}")
+                    doc.append("  [yellow]SKIP:[/]   Dolby Vision skip policy.")
+                else:
+                    doc.append(f"[white]PENDING:[/]  {base}")
+                doc.append("")
 
-        def _show_dryrun_detail(self) -> None:
-            if not self.eff.get("dry_run") or not self.queue:
-                return
-            idx = min(self.selected_idx, len(self.queue) - 1)
-            entry = self.queue[idx]
-            base = Path(entry.src).name.rsplit(".", 1)[0]
+            doc.append("-" * 60)
+            if analysed_count == total:
+                doc.append("[bold green]ALL FILES ANALYZED.[/] Re-run without --dry-run to start conversion.")
+            else:
+                doc.append("[bold yellow]ANALYZING...[/] (Recap will auto-update)")
 
-            lines = [
-                f"  File: {base}",
-                f"  {'─' * 48}",
-                f"  Class:    {entry.classification or '?'}",
-                f"  Encoder:  {entry.encoder_key or '?'}",
-                f"  DOVI:     {'Yes' if entry.has_dovi else 'No'}",
-                f"  HDR:      {'Yes' if entry.is_hdr else 'No'}",
-            ]
-            self.query_one("#detail-classification").update("\n".join(lines))
+            # Update the single full-width recap view
+            try:
+                view = self.query_one("#dryrun-recap-view")
+                view.update("\n".join(doc))
+                # Auto-focus the first time so user can scroll immediately
+                if analysed_count == 1:
+                    view.focus()
+            except Exception:
+                pass
+            
+            self._clamp_indices()
+
 
         def _select_file(self, delta: int) -> None:
             if not self.queue:
                 return
+            self._clamp_indices()
             new_idx = self.selected_idx + delta
             if 0 <= new_idx < len(self.queue):
                 self.manual_selection = True
                 self.selected_idx = new_idx
+                self._clamp_indices()
                 self._render_file_list()
-                if self.eff.get("dry_run"):
-                    self._show_dryrun_detail()
 
         def action_select_up(self) -> None:
             self._select_file(-1)
@@ -1553,7 +1726,7 @@ def main() -> int:
 
         try:
             meta = ffprobe_json(eff["ffprobe_bin"], src)
-            plan = build_plan(meta, eff)
+            plan = apply_quality_policy(build_plan(meta, eff), eff)
 
             for line in report_lines(src, dst, plan, eff):
                 print(line)
@@ -1564,7 +1737,9 @@ def main() -> int:
                 print("   ", " ".join(cmd)); print()
                 row = {"src": str(src), "dst": str(dst), "status": "planned",
                        "classification": plan["classification"], "encoder_key": plan["encoder_key"],
-                       "has_dovi": plan["has_dovi"], "is_hdr": plan["is_hdr"]}
+                       "has_dovi": plan["has_dovi"], "is_hdr": plan["is_hdr"],
+                       "vt_quality": plan.get("vt_quality"), "vt_quality_profile": plan.get("vt_quality_profile"),
+                       "sdr_deband": plan.get("sdr_deband_applied", "off")}
                 results.append(row)
                 continue
 
