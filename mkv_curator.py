@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 APP_NAME = "mkv_curator"
-APP_VERSION = "1.0"
+APP_VERSION = "1.1"
 DEFAULT_CONFIG_PATH = Path.home() / ".config" / APP_NAME / "config.toml"
 TEXT_SUB_CODECS = {"subrip", "srt", "ass", "ssa", "webvtt", "text", "mov_text"}
 BITMAP_SUB_CODECS = {"hdmv_pgs_subtitle", "pgs", "dvd_subtitle", "xsub", "dvb_subtitle"}
@@ -29,6 +29,10 @@ CURRENT_DST: Optional[str] = None
 CURRENT_PROC: Optional[subprocess.Popen] = None
 CURRENT_STATE_PATH: Optional[Path] = None
 CURRENT_LOG_PATH: Optional[Path] = None
+LIBPLACEBO_CHECK_RESULT: Optional[bool] = None
+LIBPLACEBO_CHECK_ERROR: Optional[str] = None
+DOVI_PROFILE5_CONVERSION = "libplacebo_apply_dolbyvision"
+DOVI_PROFILE5_FILTER = "libplacebo=apply_dolbyvision=1:colorspace=bt2020nc:color_primaries=bt2020:color_trc=smpte2084:range=tv:format=p010le"
 
 # Tolerant token regexes to parse FFmpeg progress lines from stderr.
 # FFmpeg output varies across encoders/builds (spacing, N/A values, kB units),
@@ -224,6 +228,35 @@ def has_dovi(stream: Dict[str, Any]) -> bool:
     return False
 
 
+def dovi_config(stream: Dict[str, Any]) -> Dict[str, Any]:
+    for sd in stream.get("side_data_list", []) or []:
+        if isinstance(sd, dict) and norm(sd.get("side_data_type")) == "dovi configuration record":
+            return sd
+    return {}
+
+
+def dovi_profile(stream: Dict[str, Any]) -> Optional[int]:
+    cfg = dovi_config(stream)
+    value = cfg.get("dv_profile")
+    try:
+        return int(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def dovi_compatibility_id(stream: Dict[str, Any]) -> Optional[int]:
+    cfg = dovi_config(stream)
+    value = cfg.get("dv_bl_signal_compatibility_id")
+    try:
+        return int(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def is_profile5_dovi_without_hdr10_base(stream: Dict[str, Any]) -> bool:
+    return dovi_profile(stream) == 5 and dovi_compatibility_id(stream) == 0
+
+
 def is_hdr_video(stream: Dict[str, Any]) -> bool:
     cp = norm(stream.get("color_primaries"))
     ct = norm(stream.get("color_transfer"))
@@ -356,13 +389,24 @@ def build_plan(meta: Dict[str, Any], eff: Dict[str, Any]) -> Dict[str, Any]:
         fr_sub_candidates = [s for s in fr_sub_candidates if not is_hi(s)]
         en_sub_candidates = [s for s in en_sub_candidates if not is_hi(s)]
 
+    dovi_prof = dovi_profile(video)
+    dovi_compat = dovi_compatibility_id(video)
+    dovi_conversion = None
+    decision_reason = pipeline["reason"]
+    if is_profile5_dovi_without_hdr10_base(video) and pipeline["encoder_key"] != "skip":
+        dovi_conversion = DOVI_PROFILE5_CONVERSION
+        decision_reason = f"{decision_reason}; Profile 5 DOVI base reshaped with libplacebo"
+
     return {
         "video": video,
         "video_mode": pipeline["video_mode"],
         "classification": pipeline["classification"],
         "encoder_key": pipeline["encoder_key"],
-        "decision_reason": pipeline["reason"],
+        "decision_reason": decision_reason,
         "has_dovi": has_dovi(video),
+        "dovi_profile": dovi_prof,
+        "dovi_compatibility_id": dovi_compat,
+        "dovi_conversion": dovi_conversion,
         "is_hdr": is_hdr_video(video),
         "is_4k": is_4k_like(video),
         "audio": {"fra": select_audio(fr_audio), "eng": select_audio(en_audio)},
@@ -445,6 +489,49 @@ def update_file_state(path: Path, src: Path, dst: Path, status: str, extra: Opti
     write_state(path, state)
 
 
+def needs_libplacebo_dovi_conversion(plan: Dict[str, Any]) -> bool:
+    return plan.get("dovi_conversion") == DOVI_PROFILE5_CONVERSION
+
+
+def ensure_libplacebo_available(ffmpeg_bin: str) -> None:
+    global LIBPLACEBO_CHECK_RESULT, LIBPLACEBO_CHECK_ERROR
+    if LIBPLACEBO_CHECK_RESULT is True:
+        return
+    if LIBPLACEBO_CHECK_RESULT is False:
+        raise RuntimeError(LIBPLACEBO_CHECK_ERROR or "FFmpeg libplacebo capability check failed")
+
+    cmd = [
+        ffmpeg_bin,
+        "-hide_banner",
+        "-f",
+        "lavfi",
+        "-i",
+        "nullsrc=s=16x16:d=0.1",
+        "-vf",
+        "libplacebo=format=yuv420p10le",
+        "-frames:v",
+        "1",
+        "-f",
+        "null",
+        "-",
+    ]
+    res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    if res.returncode == 0:
+        LIBPLACEBO_CHECK_RESULT = True
+        LIBPLACEBO_CHECK_ERROR = None
+        return
+
+    detail = (res.stderr or "").strip()
+    LIBPLACEBO_CHECK_RESULT = False
+    LIBPLACEBO_CHECK_ERROR = (
+        "Profile 5 Dolby Vision conversion requires FFmpeg libplacebo with a working "
+        "Vulkan/MoltenVK runtime. Install/repair vulkan-loader, molten-vk, and vulkan-tools, "
+        "then verify `vulkaninfo --summary` and FFmpeg libplacebo. "
+        f"FFmpeg check failed: {detail}"
+    )
+    raise RuntimeError(LIBPLACEBO_CHECK_ERROR)
+
+
 def build_video_args(plan: Dict[str, Any], eff: Dict[str, Any]) -> List[str]:
     encoder = plan["encoder_key"]
     vt_quality = plan.get("vt_quality", eff["vt_quality"])
@@ -458,6 +545,17 @@ def build_video_args(plan: Dict[str, Any], eff: Dict[str, Any]) -> List[str]:
         params = "repeat-headers=1:hdr10=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc"
         return ["-c:v", "libx265", "-preset", eff["x265_preset"], "-crf", str(eff["x265_crf_hdr"]), "-pix_fmt", "yuv420p10le", "-tag:v", "hvc1", "-movflags", "+faststart", "-x265-params", params, "-color_primaries", "bt2020", "-color_trc", "smpte2084", "-colorspace", "bt2020nc"]
     raise RuntimeError(f"Unknown encoder key: {encoder}")
+
+
+def build_video_filter_args(plan: Dict[str, Any]) -> List[str]:
+    filters = []
+    if needs_libplacebo_dovi_conversion(plan):
+        filters.append(DOVI_PROFILE5_FILTER)
+    if plan.get("apply_sdr_deband"):
+        filters.append("deband=1thr=0.02:2thr=0.02:3thr=0.02:range=16")
+    if not filters:
+        return []
+    return ["-vf", ",".join(filters)]
 
 
 def build_cmd(ffmpeg_bin: str, src: Path, dst: Path, plan: Dict[str, Any], audio_codec: str, eff: Dict[str, Any]) -> List[str]:
@@ -498,8 +596,7 @@ def build_cmd(ffmpeg_bin: str, src: Path, dst: Path, plan: Dict[str, Any], audio
             cmd += [f"-metadata:s:s:{out_s}", f"title={sub_title(lang, is_forced(s), is_hi(s))}"]
             cmd += [f"-disposition:s:{out_s}", "default+forced" if is_forced(s) else "0"]
             out_s += 1
-    if plan.get("apply_sdr_deband"):
-        cmd += ["-vf", "deband=1thr=0.02:2thr=0.02:3thr=0.02:range=16"]
+    cmd += build_video_filter_args(plan)
     cmd += build_video_args(plan, eff)
     cmd += ["-f", "mp4", str(dst)]
     return cmd
@@ -508,6 +605,12 @@ def build_cmd(ffmpeg_bin: str, src: Path, dst: Path, plan: Dict[str, Any], audio
 def report_lines(src: Path, dst: Path, plan: Dict[str, Any], eff: Dict[str, Any]) -> List[str]:
     v = plan["video"]
     lines = [f"File: {src}", f"  Output: {dst}", f"  Video: stream {v['index']} | {v.get('codec_name')} | {v.get('width')}x{v.get('height')} | hdr={plan['is_hdr']} | dovi={plan['has_dovi']} | class={plan['classification']} | encoder={plan['encoder_key']}", f"  Decision: {plan['decision_reason']}"]
+    if plan.get("has_dovi"):
+        lines.append(
+            f"  DOVI: profile={plan.get('dovi_profile', 'unknown')} | "
+            f"compatibility_id={plan.get('dovi_compatibility_id', 'unknown')} | "
+            f"conversion={plan.get('dovi_conversion') or 'none'}"
+        )
     for lang in ["fra", "eng"]:
         a = plan['audio'][lang]
         lines.append(f"  Audio {lang}: keep stream {a['index']} | {a.get('codec_name')} | {a.get('channels', '?')} ch | {tags_of(a).get('title','')}" if a else f"  Audio {lang}: none kept")
@@ -649,22 +752,35 @@ def convert_one(src: Path, dst: Path, eff: Dict[str, Any], audio_codec: str,
         plan = apply_quality_policy(plan, eff)
         row.update({"classification": plan["classification"], "encoder_key": plan["encoder_key"],
                      "has_dovi": plan["has_dovi"], "is_hdr": plan["is_hdr"],
+                     "dovi_profile": plan.get("dovi_profile"),
+                     "dovi_compatibility_id": plan.get("dovi_compatibility_id"),
+                     "dovi_conversion": plan.get("dovi_conversion"),
                      "vt_quality": plan.get("vt_quality"), "vt_quality_profile": plan.get("vt_quality_profile"),
                      "sdr_deband": plan.get("sdr_deband_applied", "off")})
 
         if plan["encoder_key"] == "skip":
             row.update({"status": FileState.SKIPPED_DOVI, "warning": "DOVI file skipped by policy"})
             update_file_state(sfile, src, dst, FileState.SKIPPED_DOVI,
-                              {"classification": plan["classification"], "encoder_key": plan["encoder_key"]})
+                              {"classification": plan["classification"], "encoder_key": plan["encoder_key"],
+                               "dovi_profile": plan.get("dovi_profile"),
+                               "dovi_compatibility_id": plan.get("dovi_compatibility_id")})
             append_log(lfile, {"event": FileState.SKIPPED_DOVI, "src": str(src), "dst": str(dst),
-                                "classification": plan["classification"]})
+                                "classification": plan["classification"],
+                                "dovi_profile": plan.get("dovi_profile"),
+                                "dovi_compatibility_id": plan.get("dovi_compatibility_id")})
             row["elapsed_sec"] = round(time.time() - started, 2)
             row["ts_end"] = now_iso()
             return row
 
+        if needs_libplacebo_dovi_conversion(plan):
+            ensure_libplacebo_available(eff["ffmpeg_bin"])
+
         cmd = build_cmd(eff["ffmpeg_bin"], src, dst, plan, audio_codec, eff)
         append_log(lfile, {"event": "planned", "src": str(src), "dst": str(dst),
-                            "classification": plan["classification"], "encoder_key": plan["encoder_key"]})
+                            "classification": plan["classification"], "encoder_key": plan["encoder_key"],
+                            "dovi_profile": plan.get("dovi_profile"),
+                            "dovi_compatibility_id": plan.get("dovi_compatibility_id"),
+                            "dovi_conversion": plan.get("dovi_conversion")})
 
         update_file_state(sfile, src, dst, FileState.RUNNING)
         append_log(lfile, {"event": "running", "src": str(src), "dst": str(dst)})
@@ -729,7 +845,8 @@ def convert_one(src: Path, dst: Path, eff: Dict[str, Any], audio_codec: str,
                 row["warning"] = "output still contains data stream"
             update_file_state(sfile, src, dst, FileState.DONE)
             append_log(lfile, {"event": "done", "src": str(src), "dst": str(dst),
-                                "warning": row.get("warning")})
+                                "warning": row.get("warning"),
+                                "dovi_conversion": plan.get("dovi_conversion")})
 
         row["elapsed_sec"] = round(time.time() - started, 2)
         row["ts_end"] = now_iso()
@@ -977,6 +1094,8 @@ def run_dry_run_recap(inp_root: Path, files: List[Path], output_dir: Optional[Pa
             p = r["plan"]
             notes = []
             if p.get("has_dovi"): notes.append("DOVI")
+            if p.get("dovi_profile") == 5: notes.append("Profile 5")
+            if p.get("dovi_conversion"): notes.append("libplacebo")
             if p.get("is_hdr"): notes.append("HDR")
             if p.get("apply_sdr_deband"): notes.append("DEBAND")
             table.add_row(
@@ -1051,7 +1170,8 @@ def run_conversion_dashboard(inp_root: Path, files: List[Path], output_dir: Opti
             try:
                 meta = ffprobe_json(eff["ffprobe_bin"], src)
                 plan = apply_quality_policy(build_plan(meta, eff), eff)
-                current_status["strategy"] = f"{plan['classification']} -> {plan['encoder_key']}"
+                conversion = " via libplacebo" if plan.get("dovi_conversion") else ""
+                current_status["strategy"] = f"{plan['classification']} -> {plan['encoder_key']}{conversion}"
                 live.update(render_layout())
 
                 def on_progress(prog: ConversionProgress):
@@ -1187,6 +1307,9 @@ def main() -> int:
                 results.append({"src": str(src), "dst": str(dst), "status": "planned",
                                "classification": plan["classification"], "encoder_key": plan["encoder_key"],
                                "has_dovi": plan["has_dovi"], "is_hdr": plan["is_hdr"],
+                               "dovi_profile": plan.get("dovi_profile"),
+                               "dovi_compatibility_id": plan.get("dovi_compatibility_id"),
+                               "dovi_conversion": plan.get("dovi_conversion"),
                                "vt_quality": plan.get("vt_quality"), "vt_quality_profile": plan.get("vt_quality_profile"),
                                "sdr_deband": plan.get("sdr_deband_applied", "off")})
                 continue
@@ -1204,16 +1327,6 @@ def main() -> int:
     summarize(results, report_path, eff["console_style"])
     if INTERRUPTED: return 130
     return 1 if failures else 0
-
-    report_path = write_reports(root, results, eff)
-    summarize(results, report_path, eff["console_style"])
-    if INTERRUPTED: return 130
-    return 1 if failures else 0
-
-if __name__ == "__main__":
-    raise SystemExit(main())
-
-
 
 if __name__ == "__main__":
     raise SystemExit(main())

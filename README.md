@@ -4,26 +4,27 @@ A pragmatic, **macOS-first** MKV-to-M4V batch conversion tool built around Apple
 
 ## What it does
 
-`mkv_curator` scans a single MKV file or an entire directory recursively. It preserves the video stream (transcoding to HEVC via hardware acceleration if needed), converts audio to AAC, converts text subtitles to Apple-compatible `mov_text`, and outputs clean `.m4v` files.
+`mkv_curator` scans a single MKV file or an entire directory recursively. It curates video to HEVC, using hardware acceleration where possible, converts audio to AAC, converts text subtitles to Apple-compatible `mov_text`, and outputs clean `.m4v` files.
 
 Main goals:
 - **macOS / Apple Ecosystem Focus:** Built specifically to leverage macOS `hevc_videotoolbox` for lightning-fast encoding and target Apple-compatible M4V containers.
 - **Opinionated Curation:** Automatically prefers French and English streams. Drops descriptive audio, VFQ (Quebec French), and bitmap subtitles (like PGS) that clutter or break MP4/M4V compatibility.
 - **Smart HDR/DOVI Handling:** Applies a configurable policy for HDR and Dolby Vision rather than a one-size-fits-all approach.
 - **Pragmatic Live Dashboard:** Real-time batch progress, technical strategy display, and live encoding metrics (FPS, speed).
-- **Resilient Batch Processing:** State/log files track every file so you can safely interrupt and resume batch runs. Auto-recovers from interruptions by cleaning up partial outputs and resuming exactly where it left off.
+- **Resilient Batch Processing:** State/log files track every file so you can safely interrupt and resume batch runs. Completed files are skipped on resume, and incomplete files are retried from the beginning.
 
 ## Current Video Policy
 
-Default encoding policy in `v1.0`:
+Default encoding policy in `v1.1`:
 
 | Source type | Default action |
 |---|---|
 | SDR | `videotoolbox_8bit` |
 | HDR without Dolby Vision | `videotoolbox_10bit` |
-| HDR with Dolby Vision | `videotoolbox_10bit` (Configurable to `libx265_10bit` or `skip`) |
+| HDR with Dolby Vision Profile 5, compatibility id 0 | `libplacebo` Dolby Vision reshaping -> `videotoolbox_10bit` |
+| Other HDR with Dolby Vision | `videotoolbox_10bit` (Configurable to `libx265_10bit` or `skip`) |
 
-Dolby Vision titles behave unpredictably across different players. The default `videotoolbox_10bit` policy is a pragmatic choice for reducing file size while keeping 4K outputs in BT.2020/PQ signaling. You can easily set DOVI files to `skip` in the config if you prefer to review them manually.
+Dolby Vision Profile 5 streams with compatibility id 0 do not contain a normal HDR10-compatible base layer. `mkv_curator` automatically applies FFmpeg `libplacebo=apply_dolbyvision=1` before encoding these files to HDR10-signaled HEVC. You can still set DOVI files to `skip` in the config if you prefer to review them manually.
 
 ## Quality Tuning for SDR
 
@@ -70,10 +71,17 @@ This tool is designed specifically for **macOS**.
 
 - **Python 3.11+** (using `uv` is recommended to run the script).
 - **FFmpeg & FFprobe**: Must be installed with VideoToolbox support.
+- **MoltenVK/Vulkan runtime**: Required only for Dolby Vision Profile 5 conversion via FFmpeg `libplacebo`.
 - **Rich**: Handles terminal formatting (installed automatically via `uv`).
 
 ```bash
 brew install ffmpeg
+```
+
+For Dolby Vision Profile 5 conversion on macOS, also install:
+
+```bash
+brew install vulkan-loader molten-vk vulkan-tools
 ```
 
 To verify your FFmpeg supports the required hardware encoder, run:
@@ -82,6 +90,13 @@ To verify your FFmpeg supports the required hardware encoder, run:
 ffmpeg -hide_banner -encoders | grep videotoolbox
 ```
 (If you want to use the optional libx265_10bit fallback policy, ensure libx265 is also listed in your encoders).
+
+To verify the Profile 5 conversion runtime, run:
+
+```
+vulkaninfo --summary
+ffmpeg -hide_banner -f lavfi -i nullsrc=s=16x16:d=0.1 -vf libplacebo=format=yuv420p10le -frames:v 1 -f null -
+```
 
 ## Installation
 
@@ -153,7 +168,7 @@ When launched with `--dry-run`, `mkv_curator` performs a complete technical anal
     - **Classification** (e.g. `hdr_4k_dovi`)
     - **Encoder** (e.g. `videotoolbox_10bit`)
     - **Quality Settings** (Effective `vt_quality` and profile)
-    - **Notes** (DOVI/HDR detection, debanding status, or skip reasons)
+    - **Notes** (DOVI/HDR detection, Profile 5 libplacebo conversion, debanding status, or skip reasons)
 
 The resulting table is natively scrollable using your terminal's normal scrollback history.
 
@@ -163,8 +178,7 @@ Long-running batches can be safely interrupted at any time using `Ctrl+C`.
 
 To pick up where you left off, simply run the same command with the `--resume` flag. The script will:
 - Skip files that were successfully completed.
-- Detect and delete partial output from the interrupted file.
-- Re-encode the interrupted file from the beginning.
+- Retry incomplete files from the beginning, overwriting any incomplete output.
 - Continue with the rest of the queue.
 
 ## Stream Selection Rules (Default)
@@ -183,12 +197,6 @@ For French content with regional labels, you can configure the VFQ policy:
 
 If `keep_languages` contains `vfq`, the policy auto-upgrades to `prefer_non_vfq`. 
 ## Output & Reporting
-
-A typical run generates:
-- The converted `.m4v` video files.
-- `mkv_curator.state.json`: tracks progress for resume support.
-- `mkv_curator.log.jsonl`: detailed event log.
-- `mkv_curator_report.json`: final batch summary.
 
 A typical run generates:
 - The converted .m4v video files.

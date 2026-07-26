@@ -1,4 +1,4 @@
-# mkv_curator v1.0 default config
+# mkv_curator v1.1 default config
 
 [paths]
 output_dir = "/Users/yourusername/output" # change it to whatever you want
@@ -8,7 +8,7 @@ ffprobe_bin = "/opt/homebrew/bin/ffprobe"
 [video]
 sdr_encoder = "videotoolbox_8bit"   # videotoolbox_8bit | videotoolbox_10bit | libx265_10bit
 hdr_encoder = "videotoolbox_10bit"  # videotoolbox_10bit | libx265_10bit
-dovi_policy = "videotoolbox_10bit"  # videotoolbox_10bit | libx265_10bit | skip
+dovi_policy = "videotoolbox_10bit"  # Profile 5 DOVI uses libplacebo first; values: videotoolbox_10bit | libx265_10bit | skip
 vt_quality = 60
 vt_quality_sdr_1080p = 70  # fallback to vt_quality if omitted
 vt_quality_sdr_4k = 60     # fallback to vt_quality if omitted

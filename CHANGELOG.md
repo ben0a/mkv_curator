@@ -2,22 +2,35 @@
 
 All notable changes to this project will be documented in this file.
 
-## [0.9] - 2026-05-25
+## [1.1] - 2026-07-26
 
 ### Added
-- **Interactive TUI dashboard** via `textual` — real-time file queue, live encoding metrics (FPS, speed, bitrate), progress bar with ETA.
-- **Pause / Resume** during conversion — pressing `Space` sends SIGSTOP/SIGCONT to FFmpeg, halting or resuming encoding mid-stream with no quality loss.
-- **Auto-discovered files** — new `.mkv` files added to the source directory during a batch are automatically detected and queued.
-- **Real FFmpeg progress parsing** — reads `frame=`, `fps=`, `speed=`, `bitrate=` from FFmpeg's stderr in real time and feeds it to the TUI.
-- **Restart current file** — pressing `r` in the TUI deletes the partial output and re-encodes the current file.
+- Automatic Dolby Vision Profile 5 conversion for streams with compatibility id 0 using FFmpeg `libplacebo=apply_dolbyvision=1` before HDR10 HEVC encoding.
+- Runtime FFmpeg/libplacebo capability check with an actionable MoltenVK/Vulkan error before long Profile 5 conversions start.
+- DOVI profile, compatibility id, and conversion-path fields in reports, logs, and dry-run output.
 
 ### Changed
-- **TUI is now the default output mode.** Use `--plain` or set `[report] tui = false` in config for the legacy inline print output.
-- **Resume logic fully implemented.** State file is now read on `--resume`: done files are skipped, crashed files have their corrupt output deleted and re-encoded.
-- Per-file processing extracted into reusable `convert_one()` function with progress callback support.
+- Default Dolby Vision Profile 5 handling now produces HDR10-signaled HEVC through the libplacebo path instead of treating the base layer as plain HDR10.
+- Documentation now calls out the MoltenVK/Vulkan dependency required for Profile 5 conversion on macOS.
+- App version is now `1.1`.
+
+## [1.0] - 2026-07-09
+
+### Added
+- Rich-based live dashboard with batch progress, selected strategy, FPS, and speed.
+- Dry-run recap table grouped by SDR, HDR, and Dolby Vision classification.
+- Resume support through `mkv_curator.state.json`, skipping files already marked done.
+- Per-profile VideoToolbox quality settings for SDR 1080p, SDR 4K, and HDR.
+- Optional SDR debanding policy.
+- VFQ policy controls for audio and subtitles.
+
+### Changed
+- TUI dashboard is the default output mode; use `--plain` or `[report] tui = false` for legacy terminal output.
+- Per-file conversion is handled through `convert_one()` with progress callbacks.
 
 ### Fixed
-- **Crash recovery.** If FFmpeg crashes mid-conversion, the corrupt `.m4v` output is detected and deleted on resume instead of being silently skipped.
+- FFmpeg progress parsing now tolerates common spacing and `N/A` variations.
+- MP4 chapter and metadata defaults avoid unwanted extra data streams.
 
 ## [0.8] - 2026-04-12
 
@@ -28,9 +41,9 @@ All notable changes to this project will be documented in this file.
 - State and JSONL log files for restart-safe processing.
 
 ### Changed
-- Default Dolby Vision handling now uses `videotoolbox_10bit`.
-- README updated for public GitHub publishing and Homebrew-friendly FFmpeg usage.
-- Public config example now uses `ffmpeg` / `ffprobe` instead of a private local binary path.
+- Default Dolby Vision handling used `videotoolbox_10bit`.
+- README was prepared for public GitHub publishing and Homebrew-friendly FFmpeg usage.
+- Public config example used `ffmpeg` / `ffprobe` instead of a private local binary path.
 
 ### Fixed
-- Default MP4 behavior now drops chapters and metadata to avoid the extra `bin_data` stream seen in earlier outputs.
+- Default MP4 behavior dropped chapters and metadata to avoid the extra `bin_data` stream seen in earlier outputs.
