@@ -65,6 +65,67 @@ class BuildCmdInterleaveTests(unittest.TestCase):
 
         self.assertNotIn("-max_interleave_delta", cmd)
 
+    def test_first_stage_omits_subtitles_when_disabled(self):
+        cmd = mkv_curator.build_cmd(
+            "ffmpeg",
+            Path("source.mkv"),
+            Path("encoded.m4v"),
+            base_plan([
+                {
+                    "index": 3,
+                    "codec_name": "subrip",
+                    "disposition": {"forced": 1},
+                    "tags": {"title": "Forced"},
+                }
+            ]),
+            "aac",
+            base_eff(),
+            include_subtitles=False,
+        )
+
+        self.assertNotIn("-max_interleave_delta", cmd)
+        self.assertNotIn("mov_text", cmd)
+        self.assertNotIn("0:3", cmd)
+
+    def test_subtitle_mux_command_copies_encoded_media_and_maps_subtitles(self):
+        plan = base_plan([
+            {
+                "index": 3,
+                "codec_name": "subrip",
+                "disposition": {"forced": 1},
+                "tags": {"title": "Forced"},
+            }
+        ])
+
+        cmd = mkv_curator.build_subtitle_mux_cmd(
+            "ffmpeg",
+            Path("source.mkv"),
+            Path("encoded.m4v"),
+            Path("output.m4v"),
+            plan,
+            base_eff(),
+        )
+
+        option_index = cmd.index("-max_interleave_delta")
+        self.assertLess(option_index, cmd.index("-map"))
+        self.assertIn("0:a?", cmd)
+        self.assertIn("1:3", cmd)
+        self.assertEqual(cmd[cmd.index("-c:v") + 1], "copy")
+        self.assertEqual(cmd[cmd.index("-c:a") + 1], "copy")
+
+    def test_duration_validation_rejects_short_output_audio(self):
+        error = mkv_curator.output_duration_error(
+            {"format": {"duration": "1000.0"}},
+            {
+                "streams": [
+                    {"codec_type": "video", "duration": "1000.0"},
+                    {"codec_type": "audio", "duration": "100.0"},
+                ]
+            },
+        )
+
+        self.assertIn("audio duration", error)
+
 
 if __name__ == "__main__":
     unittest.main()

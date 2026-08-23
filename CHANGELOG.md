@@ -6,7 +6,8 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
-- Add an early FFmpeg interleave guard for MP4/M4V `mov_text` subtitle conversion so sparse forced-subtitle gaps do not truncate audio streams.
+- Convert MP4/M4V `mov_text` subtitles in a fast remux stage after video/audio encoding, with an FFmpeg interleave guard, so sparse forced-subtitle gaps do not truncate audio streams.
+- Validate final output audio/video durations before marking a conversion done.
 
 ## [1.1] - 2026-07-26
 
