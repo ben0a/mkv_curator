@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- Add an FFmpeg interleave guard for MP4/M4V `mov_text` subtitle conversion so sparse forced-subtitle gaps do not truncate audio streams.
+
 ## [1.1] - 2026-07-26
 
 ### Added

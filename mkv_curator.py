@@ -23,6 +23,7 @@ APP_VERSION = "1.1"
 DEFAULT_CONFIG_PATH = Path.home() / ".config" / APP_NAME / "config.toml"
 TEXT_SUB_CODECS = {"subrip", "srt", "ass", "ssa", "webvtt", "text", "mov_text"}
 BITMAP_SUB_CODECS = {"hdmv_pgs_subtitle", "pgs", "dvd_subtitle", "xsub", "dvb_subtitle"}
+MOV_TEXT_MAX_INTERLEAVE_DELTA_US = "100000"
 INTERRUPTED = False
 CURRENT_SRC: Optional[str] = None
 CURRENT_DST: Optional[str] = None
@@ -598,6 +599,8 @@ def build_cmd(ffmpeg_bin: str, src: Path, dst: Path, plan: Dict[str, Any], audio
             out_s += 1
     cmd += build_video_filter_args(plan)
     cmd += build_video_args(plan, eff)
+    if out_s > 0:
+        cmd += ["-max_interleave_delta", MOV_TEXT_MAX_INTERLEAVE_DELTA_US]
     cmd += ["-f", "mp4", str(dst)]
     return cmd
 
