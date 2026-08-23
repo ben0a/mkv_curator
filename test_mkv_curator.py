@@ -50,7 +50,7 @@ class BuildCmdInterleaveTests(unittest.TestCase):
             cmd[option_index + 1],
             mkv_curator.MOV_TEXT_MAX_INTERLEAVE_DELTA_US,
         )
-        self.assertLess(option_index, cmd.index("-f"))
+        self.assertLess(option_index, cmd.index("-map"))
         self.assertLess(option_index, len(cmd) - 1)
 
     def test_no_subtitles_omits_interleave_guard(self):

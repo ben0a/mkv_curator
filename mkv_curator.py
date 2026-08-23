@@ -560,7 +560,11 @@ def build_video_filter_args(plan: Dict[str, Any]) -> List[str]:
 
 
 def build_cmd(ffmpeg_bin: str, src: Path, dst: Path, plan: Dict[str, Any], audio_codec: str, eff: Dict[str, Any]) -> List[str]:
-    cmd = [ffmpeg_bin, "-y", "-i", str(src), "-map", "0:v:0", "-map", "-0:d", "-dn"]
+    has_mov_text_subtitles = any(plan["subs"][lang] for lang in ["fra", "eng"])
+    cmd = [ffmpeg_bin, "-y", "-i", str(src)]
+    if has_mov_text_subtitles:
+        cmd += ["-max_interleave_delta", MOV_TEXT_MAX_INTERLEAVE_DELTA_US]
+    cmd += ["-map", "0:v:0", "-map", "-0:d", "-dn"]
     if eff["mp4_chapters"] == "keep":
         cmd += ["-map_chapters", "0"]
     else:
@@ -599,8 +603,6 @@ def build_cmd(ffmpeg_bin: str, src: Path, dst: Path, plan: Dict[str, Any], audio
             out_s += 1
     cmd += build_video_filter_args(plan)
     cmd += build_video_args(plan, eff)
-    if out_s > 0:
-        cmd += ["-max_interleave_delta", MOV_TEXT_MAX_INTERLEAVE_DELTA_US]
     cmd += ["-f", "mp4", str(dst)]
     return cmd
 
