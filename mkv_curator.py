@@ -563,6 +563,29 @@ def has_output_subtitles(plan: Dict[str, Any]) -> bool:
     return any(plan["subs"][lang] for lang in ["fra", "eng"])
 
 
+def append_audio_metadata_args(cmd: List[str], plan: Dict[str, Any], eff: Dict[str, Any]) -> None:
+    out_a = 0
+    for lang in ["fra", "eng"]:
+        s = plan["audio"][lang]
+        if not s:
+            continue
+        ch = int(s.get("channels", 0) or 0)
+        cmd += [
+            f"-metadata:s:a:{out_a}", f"language={lang}",
+            f"-metadata:s:a:{out_a}", f"title={audio_title(lang, True, 2)}",
+            f"-disposition:a:{out_a}", "default" if out_a == 0 else "0",
+        ]
+        out_a += 1
+        if eff["audio_mode"] == "stereo_plus_multichannel" and ch >= 6:
+            out_ch = "8" if ch >= 8 else "6"
+            cmd += [
+                f"-metadata:s:a:{out_a}", f"language={lang}",
+                f"-metadata:s:a:{out_a}", f"title={audio_title(lang, False, int(out_ch))}",
+                f"-disposition:a:{out_a}", "0",
+            ]
+            out_a += 1
+
+
 def build_cmd(ffmpeg_bin: str, src: Path, dst: Path, plan: Dict[str, Any], audio_codec: str, eff: Dict[str, Any],
               include_subtitles: bool = True) -> List[str]:
     has_mov_text_subtitles = include_subtitles and has_output_subtitles(plan)
@@ -624,6 +647,7 @@ def build_subtitle_mux_cmd(ffmpeg_bin: str, src: Path, encoded: Path, dst: Path,
         cmd += ["-map_metadata", "1"]
     else:
         cmd += ["-map_metadata", "-1"]
+    append_audio_metadata_args(cmd, plan, eff)
     out_s = 0
     for lang in ["fra", "eng"]:
         for s in plan["subs"][lang]:

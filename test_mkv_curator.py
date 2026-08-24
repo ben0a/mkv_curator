@@ -96,6 +96,10 @@ class BuildCmdInterleaveTests(unittest.TestCase):
                 "tags": {"title": "Forced"},
             }
         ])
+        plan["audio"] = {
+            "fra": {"index": 1, "channels": 6},
+            "eng": {"index": 2, "channels": 6},
+        }
 
         cmd = mkv_curator.build_subtitle_mux_cmd(
             "ffmpeg",
@@ -112,6 +116,13 @@ class BuildCmdInterleaveTests(unittest.TestCase):
         self.assertIn("1:3", cmd)
         self.assertEqual(cmd[cmd.index("-c:v") + 1], "copy")
         self.assertEqual(cmd[cmd.index("-c:a") + 1], "copy")
+        self.assertIn("-metadata:s:a:0", cmd)
+        self.assertIn("language=fra", cmd)
+        self.assertIn("title=French Stereo", cmd)
+        self.assertIn("-metadata:s:a:3", cmd)
+        self.assertIn("language=eng", cmd)
+        self.assertIn("title=English 6ch", cmd)
+        self.assertEqual(cmd[cmd.index("-disposition:a:0") + 1], "default")
 
     def test_duration_validation_rejects_short_output_audio(self):
         error = mkv_curator.output_duration_error(

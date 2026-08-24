@@ -185,7 +185,7 @@ To pick up where you left off, simply run the same command with the `--resume` f
 
 By default, `mkv_curator` is highly opinionated:
 - **Audio**: Keeps only French and English. Drops descriptive audio and VFQ (Quebec) tracks. Converts to AAC (Stereo, with fallback to 5.1/7.1 if multichannel).
-- **Subtitles**: Keeps only French and English text subtitles (SRT, ASS). Drops bitmap subtitles (PGS, VobSub) to avoid burn-in. Excludes SDH/HI unless enabled. When subtitles are converted to MP4/M4V `mov_text`, `mkv_curator` encodes video/audio first, then does a fast subtitle remux with FFmpeg `-max_interleave_delta 100000` to avoid sparse forced-subtitle gaps truncating audio streams.
+- **Subtitles**: Keeps only French and English text subtitles (SRT, ASS). Drops bitmap subtitles (PGS, VobSub) to avoid burn-in. Excludes SDH/HI unless enabled. When subtitles are converted to MP4/M4V `mov_text`, `mkv_curator` encodes video/audio first, then does a fast subtitle remux with FFmpeg `-max_interleave_delta 100000` to preserve curated stream metadata while avoiding sparse forced-subtitle gaps truncating audio streams.
 - **Chapters**: MP4 chapters are dropped by default to prevent unwanted `bin_data` streams.
 
 ### VFQ Policy
