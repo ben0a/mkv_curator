@@ -12,6 +12,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from datetime import datetime, timezone
@@ -462,15 +463,38 @@ def read_state(path: Path) -> Dict[str, Any]:
     if not path.exists():
         return {"app": APP_NAME, "version": APP_VERSION, "updated_at": now_iso(), "files": {}}
     try:
-        return json.loads(path.read_text())
-    except (json.JSONDecodeError, OSError):
+        state = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(state, dict) or not isinstance(state.get("files"), dict):
+            raise ValueError("invalid state")
+        if not all(isinstance(entry, dict) for entry in state["files"].values()):
+            raise ValueError("invalid file state")
+        return state
+    except (ValueError, OSError):
         print(f"Warning: could not read state file {path}; starting fresh", file=sys.stderr)
         return {"app": APP_NAME, "version": APP_VERSION, "updated_at": now_iso(), "files": {}}
 
 
 def write_state(path: Path, state: Dict[str, Any]) -> None:
     state["updated_at"] = now_iso()
-    path.write_text(json.dumps(state, indent=2, ensure_ascii=False))
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as tmp:
+        pending = Path(tmp.name)
+        try:
+            json.dump(state, tmp, indent=2, ensure_ascii=False)
+            tmp.close()
+            os.replace(pending, path)
+        finally:
+            pending.unlink(missing_ok=True)
+
+
+def skip_existing(src: Path, dst: Path, resume: bool, previous: dict) -> bool:
+    if dst.is_symlink():
+        return True
+    if not dst.exists():
+        return False
+    entry = previous.get(str(src), {})
+    retryable = {FileState.RUNNING, FileState.PAUSED, FileState.FAILED, "interrupted"}
+    return not (resume and entry.get("dst") == str(dst) and entry.get("status") in retryable
+                and entry.get("retry_existing", True) and dst.is_file() and not dst.samefile(src))
 
 
 def append_log(path: Path, event: Dict[str, Any]) -> None:
@@ -482,8 +506,7 @@ def append_log(path: Path, event: Dict[str, Any]) -> None:
 def update_file_state(path: Path, src: Path, dst: Path, status: str, extra: Optional[Dict[str, Any]] = None) -> None:
     state = read_state(path)
     key = str(src)
-    entry = state["files"].get(key, {})
-    entry.update({"src": str(src), "dst": str(dst), "status": status, "updated_at": now_iso()})
+    entry = {"src": key, "dst": str(dst), "status": status, "updated_at": now_iso()}
     if extra:
         entry.update(extra)
     state["files"][key] = entry
@@ -1184,7 +1207,7 @@ def write_reports(root: Path, results: List[Dict[str, Any]], eff: Dict[str, Any]
 
 # ──────────────────────── Dashboards (Rich-based) ────────────────────────
 
-def run_dry_run_recap(inp_root: Path, files: List[Path], output_dir: Optional[Path], eff: Dict[str, Any]):
+def run_dry_run_recap(inp_root: Path, files: List[Path], output_dir: Optional[Path], eff: Dict[str, Any], prev_files: dict):
     """Synchronous analysis of all files followed by a detailed Rich Table recap."""
     console = Console()
     results = []
@@ -1199,16 +1222,17 @@ def run_dry_run_recap(inp_root: Path, files: List[Path], output_dir: Optional[Pa
     ) as progress:
         task = progress.add_task("Analyzing files...", total=len(files))
         for src in files:
+            if INTERRUPTED:
+                return 130
+            dst = output_path_for(src, inp_root, output_dir)
             try:
-                meta = ffprobe_json(eff["ffprobe_bin"], src)
-                plan = apply_quality_policy(build_plan(meta, eff), eff)
-                dst = output_path_for(src, inp_root, output_dir)
-                results.append({
-                    "src": src,
-                    "dst": dst,
-                    "plan": plan,
-                    "status": "planned" if not dst.exists() else "skipped_exists"
-                })
+                if skip_existing(src, dst, eff["resume"], prev_files):
+                    results.append({"src": src, "status": FileState.SKIPPED_EXISTS})
+                else:
+                    meta = ffprobe_json(eff["ffprobe_bin"], src)
+                    plan = apply_quality_policy(build_plan(meta, eff), eff)
+                    status = FileState.SKIPPED_DOVI if plan["encoder_key"] == "skip" else "planned"
+                    results.append({"src": src, "plan": plan, "status": status})
             except Exception as e:
                 results.append({"src": src, "error": str(e), "status": "failed"})
             progress.advance(task)
@@ -1259,7 +1283,9 @@ def run_dry_run_recap(inp_root: Path, files: List[Path], output_dir: Optional[Pa
         if r["status"] == "failed":
             table.add_row(base, "[red]PROBE FAILED[/]", "-", "-", r["error"])
         elif r["status"] == "skipped_exists":
-            table.add_row(base, r["plan"]["classification"], "-", "-", "[yellow]SKIP: Exists[/]")
+            table.add_row(base, "-", "-", "-", "[yellow]SKIP: Exists[/]")
+        elif r["status"] == FileState.SKIPPED_DOVI:
+            table.add_row(base, r["plan"]["classification"], "-", "-", "[yellow]SKIP: DOVI policy[/]")
         else:
             p = r["plan"]
             notes = []
@@ -1278,7 +1304,7 @@ def run_dry_run_recap(inp_root: Path, files: List[Path], output_dir: Optional[Pa
     
     console.print(table)
     console.print("\n[bold green]DRY-RUN FINISHED.[/] Re-run without --dry-run to start conversion.\n")
-    return 0
+    return 1 if any(r["status"] == FileState.FAILED for r in results) else 0
 
 def run_conversion_dashboard(inp_root: Path, files: List[Path], output_dir: Optional[Path],
                              root: Path, sfile: Path, lfile: Path, eff: Dict[str, Any],
@@ -1292,14 +1318,7 @@ def run_conversion_dashboard(inp_root: Path, files: List[Path], output_dir: Opti
     queue = []
     for src in files:
         dst = output_path_for(src, inp_root, output_dir)
-        prev = prev_files.get(str(src), {})
-        
-        if eff["resume"] and prev.get("status") == FileState.DONE:
-            results.append({"src": str(src), "dst": str(dst), "status": FileState.SKIPPED_EXISTS})
-            continue
-            
-        if not eff["resume"] and dst.exists():
-            update_file_state(sfile, src, dst, FileState.SKIPPED_EXISTS)
+        if skip_existing(src, dst, eff["resume"], prev_files):
             results.append({"src": str(src), "dst": str(dst), "status": FileState.SKIPPED_EXISTS})
             continue
             
@@ -1423,11 +1442,15 @@ def main() -> int:
     inp = Path(args.input)
     output_dir = Path(eff["output_dir"]) if eff["output_dir"] else None
     root = output_root_for(inp, output_dir)
-    try:
-        root.mkdir(parents=True, exist_ok=True)
-    except OSError as e:
-        print(f"Error: cannot create output directory {root}: {e}", file=sys.stderr)
+    if not inp.exists():
+        print(f"Input not found: {inp}", file=sys.stderr)
         return 2
+    if not eff["dry_run"]:
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            print(f"Error: cannot create output directory {root}: {e}", file=sys.stderr)
+            return 2
     sfile = state_file(root); lfile = log_file(root)
 
     # Read existing state for resume
@@ -1439,8 +1462,8 @@ def main() -> int:
         print("No MKV files found", file=sys.stderr); return 1
 
     # 1. DRY-RUN RECAP (Beautiful Table)
-    if eff["dry_run"] and not args.plain:
-        return run_dry_run_recap(inp, files, output_dir, eff)
+    if eff["dry_run"] and eff["use_tui"]:
+        return run_dry_run_recap(inp, files, output_dir, eff, prev_files)
 
     # 2. TUI DASHBOARD (Live Progress)
     if eff["use_tui"] and not args.plain:
@@ -1452,15 +1475,7 @@ def main() -> int:
     for src in files:
         if INTERRUPTED: break
         dst = output_path_for(src, inp, output_dir)
-        prev_entry = prev_files.get(str(src), {})
-        
-        if eff["resume"] and prev_entry.get("status") == FileState.DONE:
-            results.append({"src": str(src), "dst": str(dst), "status": FileState.SKIPPED_EXISTS})
-            print(f"SKIP (resumed): {dst}")
-            continue
-
-        if not eff["resume"] and dst.exists():
-            update_file_state(sfile, src, dst, FileState.SKIPPED_EXISTS)
+        if skip_existing(src, dst, eff["resume"], prev_files):
             results.append({"src": str(src), "dst": str(dst), "status": FileState.SKIPPED_EXISTS})
             print(f"SKIP existing: {dst}")
             continue
@@ -1471,6 +1486,10 @@ def main() -> int:
             for line in report_lines(src, dst, plan, eff): print(line)
 
             if eff["dry_run"]:
+                if plan["encoder_key"] == "skip":
+                    print("  SKIP: DOVI policy")
+                    results.append({"src": str(src), "dst": str(dst), "status": FileState.SKIPPED_DOVI})
+                    continue
                 commands = build_conversion_commands(eff["ffmpeg_bin"], src, dst, plan, args.audio_codec, eff)
                 print("  Planned commands:")
                 for command in commands:
@@ -1488,14 +1507,18 @@ def main() -> int:
 
             row = convert_one(src, dst, eff, args.audio_codec, sfile, lfile, meta=meta, plan=plan)
             if row.get("status") == FileState.DONE: print(f"WROTE: {dst}\n")
-            else: failures += 1; print(f"FAILED: {src}", file=sys.stderr)
+            elif row.get("status") == FileState.SKIPPED_DOVI:
+                print(f"SKIP (DOVI policy): {src}")
+            elif row.get("status") == FileState.FAILED:
+                failures += 1
+                print(f"FAILED: {src}: {row.get('error', 'conversion failed')}", file=sys.stderr)
             results.append(row)
         except Exception as exc:
             failures += 1
             results.append({"src": str(src), "dst": str(dst), "status": FileState.FAILED, "error": str(exc)})
             print(f"FAILED: {src}: {exc}", file=sys.stderr)
 
-    report_path = write_reports(root, results, eff)
+    report_path = None if eff["dry_run"] else write_reports(root, results, eff)
     summarize(results, report_path, eff["console_style"])
     if INTERRUPTED: return 130
     return 1 if failures else 0
