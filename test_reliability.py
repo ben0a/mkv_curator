@@ -189,5 +189,5 @@ class BatchTests(unittest.TestCase):
         self.meta["streams"][0].update(pix_fmt="yuv420p10le", side_data_list=[
             {"side_data_type": "DOVI configuration record", "dv_profile": 5, "dv_bl_signal_compatibility_id": 0}])
         plan = app.build_plan(self.meta, eff)
-        self.assertIn(app.DOVI_PROFILE5_FILTER, app.build_video_filter_args(plan))
+        self.assertTrue(app.build_video_filter_args(plan)[1].startswith(app.DOVI_PROFILE5_FILTER + ","))
         self.assertIn("smpte2084", app.build_video_args(plan, eff))

@@ -557,9 +557,7 @@ def ensure_libplacebo_available(ffmpeg_bin: str) -> None:
     raise RuntimeError(LIBPLACEBO_CHECK_ERROR)
 
 
-def build_video_args(plan: Dict[str, Any], eff: Dict[str, Any]) -> List[str]:
-    encoder = plan["encoder_key"]
-    vt_quality = plan.get("vt_quality", eff["vt_quality"])
+def video_colors(plan: dict):
     video = plan.get("video", {})
     if plan.get("is_hdr") or needs_libplacebo_dovi_conversion(plan):
         hlg = video.get("color_transfer") == "arib-std-b67" and not needs_libplacebo_dovi_conversion(plan)
@@ -569,6 +567,13 @@ def build_video_args(plan: Dict[str, Any], eff: Dict[str, Any]) -> List[str]:
             video.get(key) if video.get(key) not in (None, "unknown", "unspecified") else "bt709"
             for key in ("color_primaries", "color_transfer", "color_space")
         ]
+    return primaries, transfer, matrix
+
+
+def build_video_args(plan: Dict[str, Any], eff: Dict[str, Any]) -> List[str]:
+    encoder = plan["encoder_key"]
+    vt_quality = plan.get("vt_quality", eff["vt_quality"])
+    primaries, transfer, matrix = video_colors(plan)
     common = ["-tag:v", "hvc1", "-movflags", "+faststart", "-color_primaries", primaries,
               "-color_trc", transfer, "-colorspace", matrix]
     if encoder in ("videotoolbox_8bit", "videotoolbox_10bit"):
@@ -590,8 +595,9 @@ def build_video_filter_args(plan: Dict[str, Any]) -> List[str]:
         filters.append(DOVI_PROFILE5_FILTER)
     if plan.get("apply_sdr_deband"):
         filters.append("deband=1thr=0.02:2thr=0.02:3thr=0.02:range=16")
-    if not filters:
-        return []
+    # FFmpeg 9 can drop primaries and transfer unless the frames carry them too.
+    primaries, transfer, matrix = video_colors(plan)
+    filters.append(f"setparams=color_primaries={primaries}:color_trc={transfer}:colorspace={matrix}")
     return ["-vf", ",".join(filters)]
 
 
