@@ -1,6 +1,8 @@
 """Opt-in macOS tests. All media and configuration stay in a temporary directory."""
 
+import contextlib
 import hashlib
+import io
 import json
 import os
 import signal
@@ -10,6 +12,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import mkv_curator as app
 
@@ -138,3 +141,98 @@ class MediaTests(unittest.TestCase):
 
     def test_libplacebo_runtime(self):
         app.ensure_libplacebo_available("ffmpeg")
+
+    def test_localized_movie_and_episode_tags(self):
+        from mutagen.mp4 import MP4
+
+        poster = subprocess.check_output(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=96x128",
+                                          "-frames:v", "1", "-f", "image2pipe", "-vcodec", "mjpeg", "-"])
+        self.config.write_text('[providers]\ntmdb_token="TEST_CREDENTIAL"\ntvdb_key="PRIVATE_TEST_KEY"\n')
+        sub = self.root / "episode.srt"
+        sub.write_text("1\n00:00:00,000 --> 00:00:00,500\nBonjour\n")
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=s=640x360:r=24:d=1",
+               "-f", "lavfi", "-i", "anullsrc=r=48000:cl=5.1:d=1", "-i", sub,
+               "-map", "0", "-map", "1", "-map", "2", "-metadata", "title=unwanted",
+               "-metadata:s:a:0", "language=fra", "-metadata:s:s:0", "language=eng",
+               "-c:v", "ffv1", "-c:a", "aac", "-c:s", "srt", self.src)
+        movie = self.root / "Blue.Fox.2026.MULTi.1080p.mkv"
+        episode = self.root / "XYZ.2026.S01E08.mkv"
+        self.src.rename(movie)
+        os.link(movie, episode)
+        def download(url, token=None, body=None, image=False):
+            if image:
+                return poster
+            if "/login" in url:
+                return {"data": {"token": "fake"}}
+            if "thetvdb.com" in url:
+                if "search?" in url:
+                    return {"data": [{"name": "XYZ", "year": 2026, "tvdb_id": "42"}]}
+                if "/episodes/official" in url:
+                    return {"data": {"episodes": [{"seasonNumber": 1, "number": 8, "id": 99}]}}
+                if "/episodes/99" in url:
+                    return {"data": {"seriesId": 42, "id": 99, "name": "Épisode test", "aired": "2026-03-03"}}
+                return {"data": {"name": "Agence", "image": "https://artworks.thetvdb.com/test.jpg"}}
+            if "search/movie" in url:
+                return {"results": [{"id": 5, "title": "Blue Fox", "release_date": "2026-01-01"}]}
+            return {"title": "L’été" if "fr-FR" in url else "Blue Fox", "overview": "Résumé",
+                    "poster_path": "/test.jpg", "release_date": "2026-01-01",
+                    "credits": {"cast": [{"name": "Exemple"}]},
+                    "release_dates": {"results": [{"iso_3166_1": "FR", "release_dates": [{"certification": "12"}]}]}}
+
+        def decoded(path):
+            return subprocess.check_output(["ffmpeg", "-v", "error", "-xerror", "-i", str(path),
+                                            "-map", "0:V:0", "-map", "0:a", "-f", "framemd5", "-"])
+        original = app.write_tags
+        checks = []
+        def verify(path, *args):
+            before = decoded(path)
+            result = original(path, *args)
+            checks.append(before == decoded(path))
+            return result
+        argv = ["app", "--input", str(self.root), "--config", str(self.config), "--rename", "--metadata"]
+        with patch.object(sys, "argv", argv), patch.object(app.signal, "signal"), \
+                patch.object(app, "download", side_effect=download), patch.object(app, "write_tags", side_effect=verify), \
+                patch.dict(os.environ, {"TVDB_API_KEY": "", "TMDB_TOKEN": "", "TVDB_PIN": ""}), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(app.main(), 0, out.getvalue())
+        self.assertEqual(checks, [True, True])
+        for filename, kind in [("L’été (2026).m4v", 9), ("Agence 2026 S01E08.m4v", 10)]:
+            path = self.root / filename
+            tags = MP4(path).tags
+            self.assertEqual(tags["stik"], [kind])
+            self.assertEqual(tags["covr"][0], poster)
+            if kind == 10:
+                self.assertEqual(tags["tves"], [8])
+                self.assertEqual(tags["tvsh"], ["Agence"])
+                self.assertEqual(tags["©nam"], ["Épisode test"])
+            else:
+                self.assertEqual(tags["©nam"], ["L’été"])
+                self.assertIn("----:com.apple.iTunes:iTunMOVI", tags)
+                self.assertEqual(tags["----:com.apple.iTunes:iTunEXTC"][0], b"fr-movie|-12|300|")
+            streams = app.ffprobe_json("ffprobe", path)["streams"]
+            self.assertEqual([s["tags"]["handler_name"] for s in streams if s["codec_type"] == "audio"],
+                             ["Français · Stéréo", "Français · 5.1"])
+            self.assertEqual(sum(s["codec_type"] == "subtitle" for s in streams), 1)
+        for path in self.root.glob("*.json*"):
+            self.assertNotIn("TEST_CREDENTIAL", path.read_text())
+            self.assertNotIn("PRIVATE_TEST_KEY", path.read_text())
+        state = app.read_state(app.state_file(self.root))["files"]
+        self.assertEqual(state[str(episode)]["provider"], "TheTVDB")
+        self.assertTrue(state[str(movie)]["artwork"])
+        self.assertEqual(state[str(movie)]["metadata_language"], "fr")
+
+    def test_tagging_failure_keeps_playable_candidate(self):
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=s=640x360:r=24:d=1", "-c:v", "ffv1", self.src)
+        def corrupt(path, *_):
+            path.write_bytes(b"damaged")
+            return False
+        with patch.object(sys, "argv", ["app", "--input", str(self.src), "--config", str(self.config),
+                                       "--metadata", "--plain"]), patch.object(app.signal, "signal"), \
+                patch.object(app.Catalog, "lookup", return_value=({"title": "Test"}, None)), \
+                patch.object(app, "write_tags", side_effect=corrupt), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(app.main(), 0)
+        ffmpeg("-i", self.dst, "-f", "null", "-")
+        row = json.loads((self.root / "mkv_curator_report.json").read_text())["results"][0]
+        self.assertIn("tagging failed", row["warning"])
+        self.assertEqual(row["metadata_status"], "review")
+        self.assertFalse(list(self.root.glob(".mkv_curator-*")))

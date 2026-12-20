@@ -15,7 +15,7 @@ Main goals:
 
 ## Current Video Policy
 
-Default encoding policy in `v1.2`
+Default encoding policy in `v1.3`
 
 | Source type | Default action |
 |---|---|
@@ -74,7 +74,7 @@ This tool is designed specifically for **macOS**.
 - **Python 3.11+** (using `uv` is recommended to run the script).
 - **FFmpeg & FFprobe**: Must be installed with VideoToolbox support.
 - **MoltenVK/Vulkan runtime**: Required only for Dolby Vision Profile 5 conversion via FFmpeg `libplacebo`.
-- **Rich**: Handles terminal formatting (installed automatically via `uv`).
+- **Python packages**: uv installs Rich, GuessIt and Mutagen from the script header.
 
 ```bash
 brew install ffmpeg
@@ -114,6 +114,49 @@ cp -n config.example.toml ~/.config/mkv_curator/config.toml
 ```
 
 You can also pass a custom file with `--config`. The app checks `--ffmpeg-bin` and `--ffprobe-bin` first, then the matching `[paths]` settings, then `ffmpeg` and `ffprobe` on PATH. When upgrading, remove obsolete binary paths or replace them with working executables. Existing state files remain readable.
+
+## Library naming and embedded metadata
+
+Both options are off by default. Try a read-only preview first. It shows local names and defers all online lookups, so the final French titles can differ.
+
+```sh
+uv run mkv_curator.py --input "/path/to/library" --recursive --rename --metadata --dry-run
+uv run mkv_curator.py --input "/path/to/library" --recursive --rename --metadata
+```
+
+| Flags | Output |
+|---|---|
+| `--rename` | Clean filenames from the source name and video dimensions. Works offline. |
+| `--metadata` | Keep the original stem. Look up catalog tags and artwork, and label selected tracks such as `Français · 5.1` and `English · Stereo`. |
+| Both | Prefer the matched French title, then English, then the cleaned source title. |
+
+Set `rename = true` or `metadata = true` under `[behavior]` to enable either option by default. Existing folders are preserved. For example, a release folder remains a release folder even when its output filename changes.
+
+- `Example.Movie.2026.MULTi.1080p.WEB-DL.mkv` becomes `Example Movie (2026).m4v`. UHD movies get `4k`. A Full HD companion gets `1080p` if the UHD edition is in the batch or a matching `4k.m4v` exists beside the output. Existing files are never renamed.
+- `Example.Show.2025.S02E04.2160p.mkv` becomes `Example Show 2025 S02E04.m4v`. Episode titles live in the tags. Multi-episode files keep all episode numbers and are flagged for manual metadata review.
+- A batch that produces duplicate destination names in the same folder flags both files before encoding. Use the same flags and `--resume` to skip existing localized outputs, even offline.
+
+### One-time provider setup
+
+For online matching, add only the credentials you use to your **private** `~/.config/mkv_curator/config.toml` file. Keep this file outside Git and restrict its permissions with `chmod 600 ~/.config/mkv_curator/config.toml`. Environment variables take precedence.
+
+| Private setting under `[providers]` | Environment | Purpose |
+|---|---|---|
+| `tmdb_token` | `TMDB_TOKEN` | [TMDB API Read Access Token](https://www.themoviedb.org/settings/api) for movies and fallback episode lookup |
+| `tvdb_key` | `TVDB_API_KEY` | [TheTVDB v4 API key](https://www.thetvdb.com/dashboard/account/apikey) for episodes in aired order |
+| `tvdb_pin` | `TVDB_PIN` | Subscriber PIN only for user-supported keys. [Access terms](https://github.com/thetvdb/v4-api) may require a subscription. |
+
+The script runs without Subler. Catalog requests use the parsed title, year and episode identifiers. Media files are processed locally. Provider settings are excluded from effective configuration, state, logs and reports.
+
+Movie and series matches require a unique normalized title and the source year when known. The script prefers French data and fills gaps from English. It embeds available titles, summaries, dates, genres, credits, ratings, show information and posters. `--metadata` overrides `map_metadata` to discard release tags. It labels the existing tracks without changing the configured track selection.
+
+An uncertain match, missing token or service failure keeps the conversion and adds a review warning. If tagging or the second media check fails, the verified untagged file is published. Allow temporary space for a second copy. Reports include `metadata_status`, `provider`, `metadata_language` and `artwork` as applicable. Existing outputs are skipped, so a later run will not retag an existing file in place.
+
+### Credits
+
+This product uses the [TMDB API](https://www.themoviedb.org/) but is not endorsed or certified by TMDB. Metadata provided by [TheTVDB](https://thetvdb.com/). Follow each provider's terms for your use of data and images.
+
+The project source remains MIT licensed. uv installs [GuessIt](https://github.com/guessit-io/guessit) (LGPL-3.0-or-later) and [Mutagen](https://github.com/quodlibet/mutagen) (GPL-2.0-or-later) separately. Their licenses apply to those packages. Review redistribution obligations before bundling dependencies.
 
 ## Quick start
 
@@ -222,11 +265,11 @@ Failure reports include the stage and a bounded tail of FFmpeg diagnostics. Inte
 Run the fast tests with Python 3.11 or newer and uv.
 
 ```sh
-uv run --no-project --with 'rich>=13.9.0' python -m unittest
+uv run --no-project --with 'rich>=13.9.0' --with 'guessit>=4.5.5,<5' --with 'mutagen>=1.48.1,<2' python -m unittest
 ```
 
-The optional macOS checks generate disposable media and exercise VideoToolbox, x265, sparse subtitles, failed remuxes, Ctrl+C and the libplacebo runtime. They need FFmpeg with libx264, libx265 and libplacebo, FFprobe, MoltenVK and `pgrep`. They do not measure the visual fidelity of Dolby Vision footage.
+The optional macOS checks generate disposable media and exercise VideoToolbox, x265, sparse subtitles, failed remuxes, Ctrl+C and the libplacebo runtime. They need FFmpeg with libx264, libx265 and libplacebo, FFprobe, MoltenVK and `pgrep`. They do not measure the visual fidelity of Dolby Vision footage. Catalog responses in tests are simulated. Tests generate real tagged files, check embedded posters, and compare decoded frames and audio before and after tagging.
 
 ```sh
-uv run --no-project --with 'rich>=13.9.0' python -m unittest -v media_checks
+uv run --no-project --with 'rich>=13.9.0' --with 'guessit>=4.5.5,<5' --with 'mutagen>=1.48.1,<2' python -m unittest -v media_checks
 ```
