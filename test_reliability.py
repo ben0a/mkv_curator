@@ -1,7 +1,6 @@
 import contextlib
 import io
 import json
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -133,3 +132,62 @@ class BatchTests(unittest.TestCase):
             self.assertIn("audio duration", validate(tracks))
         plan["audio"]["eng"]["tags"] = {"DURATION": "00:01:40.000000000"}
         self.assertIsNone(validate(tracks))
+
+    def test_language_aliases_and_vfq(self):
+        for alias in ("fr", "fre", "fra", "FR", " Fre "):
+            self.assertEqual(app.language_settings([alias, "fra"], "audio", "exclude"), (["fra"], "exclude"))
+        self.assertEqual(self.cli("--keep-audio-langs", "fr,FRE,EN,eng,vfq", "--keep-sub-langs", "VFQ",
+                                  "--print-effective-config"), 0)
+        eff = json.loads(self.output)
+        self.assertEqual(eff["keep_audio_langs"], ["fra", "eng"])
+        self.assertEqual(eff["keep_sub_langs"], ["fra"])
+        self.assertEqual(eff["sub_vfq_policy"], "prefer_non_vfq")
+        self.meta["streams"].extend([
+            {"index": 1, "codec_type": "audio", "tags": {"language": "spa", "title": "Original"}},
+            {"index": 2, "codec_type": "audio", "tags": {"language": "fra", "title": "VFQ"}},
+            {"index": 3, "codec_type": "subtitle", "codec_name": "subrip", "tags": {"language": "fr-ca"}},
+            {"index": 4, "codec_type": "subtitle", "codec_name": "dvd_subtitle", "tags": {"language": "fr"}},
+            {"index": 5, "codec_type": "subtitle", "codec_name": "subrip", "tags": {"language": "fr", "title": "SDH VFQ"}},
+        ])
+        plan = app.build_plan(self.meta, eff)
+        self.assertIsNone(plan["audio"]["eng"])
+        self.assertEqual(plan["audio"]["fra"]["index"], 2)
+        self.assertEqual([s["index"] for s in plan["subs"]["fra"]], [3])
+        self.meta["streams"].append({"index": 6, "codec_type": "audio", "tags": {"language": "fre"}})
+        self.assertEqual(app.build_plan(self.meta, eff)["audio"]["fra"]["index"], 6)
+
+    def test_configuration_errors_precede_writes(self):
+        for flag in ("--keep-audio-langs", "--keep-sub-langs"):
+            self.assertEqual(self.cli(flag, "eng,spa", "--output-dir", str(self.root / "new")), 2)
+            self.assertIn("spa", self.output)
+            self.assertIn("Accepted values", self.output)
+        self.assertFalse((self.root / "new").exists())
+        self.assertEqual(self.cli("--ffmpeg-bin", str(self.src)), 2)
+        self.assertIn("not executable", self.output)
+        self.assertFalse(self.state.exists())
+
+    def test_config_and_cli_tool_precedence(self):
+        cfg = self.root / "tools.toml"
+        cfg.write_text('[paths]\nffmpeg_bin="custom"\nffprobe_bin="customprobe"\n')
+        for args, expected in [([], "ffmpeg"), (["--config", str(cfg)], "custom"),
+                               (["--config", str(cfg), "--ffmpeg-bin", "override"], "override")]:
+            with patch.object(sys, "argv", ["app", "--input", str(self.src), "--print-effective-config", *args]), \
+                    patch.object(app, "DEFAULT_CONFIG_PATH", self.root / "absent"), \
+                    patch.object(app.signal, "signal"), contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(app.main(), 0)
+                self.assertEqual(json.loads(out.getvalue())["ffmpeg_bin"], expected)
+
+    def test_dovi_profile5_and_sdr_signaling(self):
+        self.cli("--print-effective-config")
+        eff = json.loads(self.output)
+        for encoder in ("videotoolbox_10bit", "libx265_10bit"):
+            eff["sdr_encoder"] = encoder
+            args = app.build_video_args(app.build_plan(self.meta, eff), eff)
+            self.assertIn("bt709", args)
+            self.assertNotIn("smpte2084", args)
+            self.assertNotIn("hdr10=1", " ".join(args))
+        self.meta["streams"][0].update(pix_fmt="yuv420p10le", side_data_list=[
+            {"side_data_type": "DOVI configuration record", "dv_profile": 5, "dv_bl_signal_compatibility_id": 0}])
+        plan = app.build_plan(self.meta, eff)
+        self.assertIn(app.DOVI_PROFILE5_FILTER, app.build_video_filter_args(plan))
+        self.assertIn("smpte2084", app.build_video_args(plan, eff))

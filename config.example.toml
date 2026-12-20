@@ -1,9 +1,9 @@
 # mkv_curator v1.1 default config
 
 [paths]
-output_dir = "/Users/yourusername/output" # change it to whatever you want
-ffmpeg_bin = "/opt/homebrew/bin/ffmpeg"
-ffprobe_bin = "/opt/homebrew/bin/ffprobe"
+# output_dir = "/path/to/output"  # defaults to the input location
+ffmpeg_bin = "ffmpeg"
+ffprobe_bin = "ffprobe"
 
 [video]
 sdr_encoder = "videotoolbox_8bit"   # videotoolbox_8bit | videotoolbox_10bit | libx265_10bit

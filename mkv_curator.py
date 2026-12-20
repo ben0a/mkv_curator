@@ -96,14 +96,24 @@ def as_bool(v: Any, default: bool = False) -> bool:
     return bool(v)
 
 
-def as_list(v: Any, default: Optional[List[str]] = None) -> List[str]:
-    if v is None:
-        return list(default or [])
-    if isinstance(v, list):
-        return [str(x) for x in v]
-    if isinstance(v, str):
-        return [x.strip() for x in v.split(",") if x.strip()]
-    return list(default or [])
+LANGUAGES = {"fra": "fra", "fre": "fra", "fr": "fra", "eng": "eng", "en": "eng", "vfq": "fra"}
+
+
+def language_settings(value, section, policy):
+    if isinstance(value, str):
+        value = value.split(",")
+    if not isinstance(value, list):
+        raise ValueError(f"{section}.keep_languages must be a list or comma-separated string")
+    languages = []
+    for item in value:
+        alias = norm(str(item))
+        if alias not in LANGUAGES:
+            raise ValueError(f"unsupported {section} language {item!r}. Accepted values are {', '.join(LANGUAGES)}")
+        if alias == "vfq" and policy == "exclude":
+            policy = "prefer_non_vfq"
+        if LANGUAGES[alias] not in languages:
+            languages.append(LANGUAGES[alias])
+    return languages, policy
 
 
 def load_toml(path: Path) -> Dict[str, Any]:
@@ -147,37 +157,22 @@ def is_hi(stream: Dict[str, Any]) -> bool:
     return any(x in norm(title_blob(stream)) for x in ["sdh", "hearing impaired", "malentendant"])
 
 
-def is_french(stream: Dict[str, Any]) -> bool:
-    lang = norm(tags_of(stream).get("language"))
-    txt = norm(title_blob(stream))
-    return lang in {"fra", "fre", "fr"} or any(x in txt for x in ["french", "français", "francais", "vff", "vfi"])
-
-
-def is_english(stream: Dict[str, Any]) -> bool:
-    lang = norm(tags_of(stream).get("language"))
-    txt = norm(title_blob(stream))
-    return lang in {"eng", "en"} or any(x in txt for x in ["english", "original", "vo"])
-
-
 def stream_lang_code(stream: Dict[str, Any]) -> Optional[str]:
-    if is_french(stream):
-        return "fra"
-    if is_english(stream):
-        return "eng"
     lang = norm(tags_of(stream).get("language"))
-    return lang or None
+    if lang not in {"", "und", "unknown"}:
+        if lang == "fr-ca":
+            return "fra"
+        return LANGUAGES.get(lang, lang)
+    txt = norm(title_blob(stream))
+    if is_vfq(stream) or any(x in txt for x in ["french", "français", "francais", "vff", "vfi"]):
+        return "fra"
+    if "english" in txt or "original" in txt or re.search(r"\bvo\b", txt):
+        return "eng"
+    return None
 
 
 def allowed_lang(stream: Dict[str, Any], keep_langs: List[str]) -> bool:
-    code = stream_lang_code(stream)
-    if code is None:
-        return False
-    keep = {norm(x) for x in keep_langs}
-    aliases = {"fra": {"fra", "fre", "fr"}, "eng": {"eng", "en"}}
-    for preferred, vals in aliases.items():
-        if preferred in keep and code in vals:
-            return True
-    return code in keep
+    return stream_lang_code(stream) in keep_langs
 
 
 def is_descriptive(stream: Dict[str, Any]) -> bool:
@@ -283,7 +278,7 @@ def decide_video_pipeline(stream: Dict[str, Any], eff: Dict[str, Any]) -> Dict[s
     classification = classify_source(stream)
     force = eff.get("force_encoder")
     if force:
-        video_mode = "hdr_keep" if "10bit" in force else "sdr_direct"
+        video_mode = "hdr_keep" if is_hdr_video(stream) else "sdr_direct"
         return {"classification": classification, "encoder_key": force, "video_mode": video_mode, "reason": "forced encoder override"}
     if classification in {"sdr_1080p", "sdr_4k"}:
         return {"classification": classification, "encoder_key": eff["sdr_encoder"], "video_mode": "sdr_direct", "reason": "SDR source -> SDR HEVC"}
@@ -565,15 +560,27 @@ def ensure_libplacebo_available(ffmpeg_bin: str) -> None:
 def build_video_args(plan: Dict[str, Any], eff: Dict[str, Any]) -> List[str]:
     encoder = plan["encoder_key"]
     vt_quality = plan.get("vt_quality", eff["vt_quality"])
-    if encoder == "skip":
-        raise RuntimeError("skip encoder should not build video args")
-    if encoder == "videotoolbox_8bit":
-        return ["-c:v", "hevc_videotoolbox", "-profile:v", "main", "-pix_fmt", "yuv420p", "-tag:v", "hvc1", "-allow_sw", "1", "-q:v", str(vt_quality), "-movflags", "+faststart", "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709"]
-    if encoder == "videotoolbox_10bit":
-        return ["-c:v", "hevc_videotoolbox", "-profile:v", "main10", "-pix_fmt", "p010le", "-tag:v", "hvc1", "-allow_sw", "1", "-q:v", str(vt_quality), "-movflags", "+faststart", "-color_primaries", "bt2020", "-color_trc", "smpte2084", "-colorspace", "bt2020nc"]
+    video = plan.get("video", {})
+    if plan.get("is_hdr") or needs_libplacebo_dovi_conversion(plan):
+        hlg = video.get("color_transfer") == "arib-std-b67" and not needs_libplacebo_dovi_conversion(plan)
+        primaries, transfer, matrix = "bt2020", "arib-std-b67" if hlg else "smpte2084", "bt2020nc"
+    else:
+        primaries, transfer, matrix = [
+            video.get(key) if video.get(key) not in (None, "unknown", "unspecified") else "bt709"
+            for key in ("color_primaries", "color_transfer", "color_space")
+        ]
+    common = ["-tag:v", "hvc1", "-movflags", "+faststart", "-color_primaries", primaries,
+              "-color_trc", transfer, "-colorspace", matrix]
+    if encoder in ("videotoolbox_8bit", "videotoolbox_10bit"):
+        profile, pixel_format = ("main10", "p010le") if encoder == "videotoolbox_10bit" else ("main", "yuv420p")
+        return ["-c:v", "hevc_videotoolbox", "-profile:v", profile, "-pix_fmt", pixel_format,
+                "-allow_sw", "1", "-q:v", str(vt_quality)] + common
     if encoder == "libx265_10bit":
-        params = "repeat-headers=1:hdr10=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc"
-        return ["-c:v", "libx265", "-preset", eff["x265_preset"], "-crf", str(eff["x265_crf_hdr"]), "-pix_fmt", "yuv420p10le", "-tag:v", "hvc1", "-movflags", "+faststart", "-x265-params", params, "-color_primaries", "bt2020", "-color_trc", "smpte2084", "-colorspace", "bt2020nc"]
+        params = "repeat-headers=1"
+        if transfer == "smpte2084":
+            params += ":hdr10=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc"
+        return ["-c:v", "libx265", "-preset", eff["x265_preset"], "-crf", str(eff["x265_crf_hdr"]),
+                "-pix_fmt", "yuv420p10le", "-x265-params", params] + common
     raise RuntimeError(f"Unknown encoder key: {encoder}")
 
 
@@ -1031,8 +1038,8 @@ def estimate_total_time(elapsed_sec: float, progress: ConversionProgress, total_
 
 def effective_settings(args, cfg: Dict[str, Any]) -> Dict[str, Any]:
     output_dir = args.output_dir if args.output_dir is not None else cfg_get(cfg, "paths", "output_dir")
-    ffmpeg_bin = args.ffmpeg_bin if args.ffmpeg_bin is not None else cfg_get(cfg, "paths", "ffmpeg_bin", "/opt/ffmpeg-zimg/bin/ffmpeg")
-    ffprobe_bin = args.ffprobe_bin if args.ffprobe_bin is not None else cfg_get(cfg, "paths", "ffprobe_bin", "/opt/ffmpeg-zimg/bin/ffprobe")
+    ffmpeg_bin = args.ffmpeg_bin if args.ffmpeg_bin is not None else cfg_get(cfg, "paths", "ffmpeg_bin", "ffmpeg")
+    ffprobe_bin = args.ffprobe_bin if args.ffprobe_bin is not None else cfg_get(cfg, "paths", "ffprobe_bin", "ffprobe")
     recursive = args.recursive or as_bool(cfg_get(cfg, "behavior", "recursive", False))
     resume = args.resume or as_bool(cfg_get(cfg, "behavior", "resume", False))
     vt_quality = args.vt_quality if args.vt_quality is not None else int(cfg_get(cfg, "video", "vt_quality", 60))
@@ -1050,16 +1057,12 @@ def effective_settings(args, cfg: Dict[str, Any]) -> Dict[str, Any]:
     force_encoder = args.force_encoder if args.force_encoder is not None else cfg_get(cfg, "video", "force_encoder")
     audio_mode = args.audio_mode if args.audio_mode is not None else cfg_get(cfg, "audio", "mode", "stereo_plus_multichannel")
     subtitle_mode = args.subtitle_mode if args.subtitle_mode is not None else cfg_get(cfg, "subtitles", "mode", "forced_and_full")
-    keep_audio_langs = as_list(args.keep_audio_langs if args.keep_audio_langs is not None else cfg_get(cfg, "audio", "keep_languages", ["fra", "eng"]), ["fra", "eng"])
-    keep_sub_langs = as_list(args.keep_sub_langs if args.keep_sub_langs is not None else cfg_get(cfg, "subtitles", "keep_languages", ["fra", "eng"]), ["fra", "eng"])
-    audio_vfq_policy = sanitize_vfq_policy(cfg_get(cfg, "audio", "vfq_policy", "exclude"))
-    sub_vfq_policy = sanitize_vfq_policy(cfg_get(cfg, "subtitles", "vfq_policy", "exclude"))
-    keep_audio_norm = {norm(x) for x in keep_audio_langs}
-    keep_sub_norm = {norm(x) for x in keep_sub_langs}
-    if "vfq" in keep_audio_norm and audio_vfq_policy == "exclude":
-        audio_vfq_policy = "prefer_non_vfq"
-    if "vfq" in keep_sub_norm and sub_vfq_policy == "exclude":
-        sub_vfq_policy = "prefer_non_vfq"
+    keep_audio_langs, audio_vfq_policy = language_settings(
+        args.keep_audio_langs if args.keep_audio_langs is not None else cfg_get(cfg, "audio", "keep_languages", ["fra", "eng"]),
+        "audio", sanitize_vfq_policy(cfg_get(cfg, "audio", "vfq_policy", "exclude")))
+    keep_sub_langs, sub_vfq_policy = language_settings(
+        args.keep_sub_langs if args.keep_sub_langs is not None else cfg_get(cfg, "subtitles", "keep_languages", ["fra", "eng"]),
+        "subtitles", sanitize_vfq_policy(cfg_get(cfg, "subtitles", "vfq_policy", "exclude")))
     allow_sdh_fallback = args.allow_sdh_fallback or as_bool(cfg_get(cfg, "subtitles", "allow_sdh_fallback", False))
     console_style = args.console_style if args.console_style is not None else cfg_get(cfg, "report", "console_style", "rich")
     write_json = as_bool(args.write_json if args.write_json is not None else cfg_get(cfg, "report", "write_json", True), True)
@@ -1358,17 +1361,20 @@ def main() -> int:
 
     config_path = Path(args.config) if args.config else DEFAULT_CONFIG_PATH
     cfg = load_toml(config_path) if config_path.exists() else {}
-    eff = effective_settings(args, cfg)
+    try:
+        eff = effective_settings(args, cfg)
+    except ValueError as exc:
+        print(f"Configuration error: {exc}", file=sys.stderr)
+        return 2
     if args.print_effective_config:
         print_effective_config(eff, config_path)
         return 0
 
-    ffmpeg_ok = shutil.which(eff["ffmpeg_bin"]) is not None or Path(eff["ffmpeg_bin"]).exists()
-    ffprobe_ok = shutil.which(eff["ffprobe_bin"]) is not None or Path(eff["ffprobe_bin"]).exists()
-    if not ffmpeg_ok:
-        print(f"ffmpeg not found: {eff['ffmpeg_bin']}", file=sys.stderr); return 2
-    if not ffprobe_ok:
-        print(f"ffprobe_bin not found: {eff['ffprobe_bin']}", file=sys.stderr); return 2
+    for tool in ("ffmpeg_bin", "ffprobe_bin"):
+        binary = eff[tool]
+        if not isinstance(binary, str) or not shutil.which(binary):
+            print(f"{tool} not found or not executable: {binary}. Check your config or PATH.", file=sys.stderr)
+            return 2
 
     inp = Path(args.input)
     output_dir = Path(eff["output_dir"]) if eff["output_dir"] else None
