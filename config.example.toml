@@ -1,4 +1,4 @@
-# mkv_curator v1.2 default config
+# mkv_curator v1.3 default config
 # Audio and subtitle aliases: fra/fre/fr, eng/en, vfq (French with regional fallback).
 
 [paths]
@@ -33,8 +33,17 @@ vfq_policy = "exclude"   # exclude | allow | prefer_non_vfq
 [behavior]
 recursive = false
 resume = false       # resume from last interrupted session using state file
+rename = false       # clean filenames in place within the output folder structure
+metadata = false     # online tags and posters, simplified audio labels
 mp4_chapters = "drop"   # keep | drop
 map_metadata = false
+
+[providers]
+# Fill these only in ~/.config/mkv_curator/config.toml. Never commit credentials.
+# See the README under One-time provider setup. TMDB alone covers movies and TV.
+tmdb_token = ""    # TMDB API Read Access Token, or set TMDB_TOKEN
+tvdb_key = ""      # Optional TheTVDB v4 project key, or set TVDB_API_KEY
+tvdb_pin = ""      # Only for subscriber-supported keys, or set TVDB_PIN
 
 [report]
 tui = true           # true for TUI dashboard (default), set to false or use --plain for legacy output

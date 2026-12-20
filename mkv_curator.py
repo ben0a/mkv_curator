@@ -1,13 +1,14 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["rich>=13.9.0"]
+# dependencies = ["rich>=13.9.0", "guessit>=4.5.5,<5", "mutagen>=1.48.1,<2"]
 # ///
 
 import argparse
 import json
 import math
 import os
+import plistlib
 import re
 import shutil
 import signal
@@ -16,13 +17,17 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
+import urllib.request
 from collections import deque
 from datetime import datetime, timezone
+from functools import lru_cache
+from urllib.parse import urlencode, urlsplit
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 APP_NAME = "mkv_curator"
-APP_VERSION = "1.2"
+APP_VERSION = "1.3"
 DEFAULT_CONFIG_PATH = Path.home() / ".config" / APP_NAME / "config.toml"
 TEXT_SUB_CODECS = {"subrip", "srt", "ass", "ssa", "webvtt", "text", "mov_text"}
 BITMAP_SUB_CODECS = {"hdmv_pgs_subtitle", "pgs", "dvd_subtitle", "xsub", "dvb_subtitle"}
@@ -70,6 +75,8 @@ except Exception:
     tomllib = None
 
 from rich.console import Console
+from rich.markup import escape
+from rich.progress import track
 from rich.table import Table
 from rich.panel import Panel
 from rich.live import Live
@@ -439,6 +446,436 @@ def output_path_for(src: Path, input_root: Path, output_dir: Optional[Path]) -> 
     return output_dir / rel_parent / f"{src.stem}.m4v"
 
 
+def identify(src: Path) -> dict:
+    from guessit import guessit
+
+    parsed = guessit(src.name)
+    title, year = parsed.get("title"), parsed.get("year")
+    season, episode = parsed.get("season"), parsed.get("episode")
+    episodes = episode if isinstance(episode, list) else [episode]
+    if parsed.get("type") == "episode":
+        if not isinstance(season, int) or not all(isinstance(n, int) for n in episodes):
+            return {}
+        numeric = re.match(r"^(\d+(?:\.\d+)+)[ ._-]+s\d+e\d+", src.stem, re.I)
+        if numeric:
+            title = numeric[1]
+        elif not title or re.match(r"^(?:s\d+e\d+|\d+x\d+)(?=[ ._-]|$)", src.stem, re.I):
+            parent = src.parent
+            if re.fullmatch(r"(?:saison|season|s)[ ._-]*\d+", parent.name, re.I):
+                parent = parent.parent
+            title = parent.name
+            if norm(title) in {"tv", "shows", "series", "séries", "downloads", "episodes"}:
+                return {}
+            match = re.fullmatch(r"(.+?)\s+\(?((?:19|20)\d{2})\)?", title)
+            if match:
+                title, year = match[1], int(match[2])
+    else:
+        season, episodes = None, []
+        # GuessIt treats a sequel title such as "Part Two" as a disc number.
+        if parsed.get("part"):
+            part = re.search(r"\bpart(?:ie)?[ ._-]+(?:\d+|[ivx]+|one|two|three)\b", src.stem, re.I)
+            if isinstance(title, str) and part:
+                title += " " + re.sub(r"[._-]", " ", part[0])
+            else:
+                return {}
+    if not isinstance(title, str) or not title.strip() or isinstance(year, list):
+        return {}
+    return {"title": title.strip(), "year": year, "season": season, "episodes": episodes}
+
+
+def title_key(title: str) -> str:
+    return "".join(c for c in unicodedata.normalize("NFKD", title.casefold()) if c.isalnum())
+
+
+def clean_stem(identity: dict, data: dict) -> str:
+    series = identity["season"] is not None
+    title = data.get("show" if series else "title") or identity["title"]
+    title = re.sub(r'[/\\:*?"<>|\x00-\x1f]+', " ", title)
+    title = " ".join(title.split()).strip(" .")
+    if not title:
+        raise ValueError("empty title")
+    year = identity["year"]
+    if series:
+        if year and not re.search(rf"\b{year}\)?$", title):
+            title += f" {year}"
+        return f"{title} S{identity['season']:02d}" + "".join(f"E{n:02d}" for n in identity["episodes"])
+    year = year or str(data.get("date") or "")[:4]
+    return f"{title} ({year})" if re.fullmatch(r"[0-9]{4}", str(year)) else title
+
+
+def choose_match(rows, identity, names, date):
+    target = title_key(identity["title"])
+    year = identity["year"]
+    matches = {}
+    for row in rows:
+        if year and str(row.get(date) or "")[:4] != str(year):
+            continue
+        if target and any(title_key(n) == target for n in names(row) if isinstance(n, str)):
+            key = row.get("tvdb_id") or row.get("id")
+            if str(key).isdigit():
+                matches[int(key)] = row
+    if len(matches) != 1:
+        raise LookupError("ambiguous or missing title")
+    return next(iter(matches))
+
+
+def unique_episode(episodes, season, number):
+    found = [ep for ep in episodes if ep.get("seasonNumber") == season and ep.get("number") == number]
+    if len(found) != 1:
+        raise LookupError("episode mismatch")
+    return int(found[0]["id"])
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def download(url, token=None, body=None, *, image=False):
+    headers = {"User-Agent": f"{APP_NAME}/{APP_VERSION}", "Accept": "image/*" if image else "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    if body:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, json.dumps(body).encode() if body else None, headers)
+    with urllib.request.build_opener(NoRedirect).open(req, timeout=10) as response:
+        limit = (10 if image else 5) * 1024 * 1024
+        raw = response.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError("provider response too large")
+    return raw if image else json.loads(raw)
+
+
+def preferred_rating(ratings):
+    for country in ("fr", "fra", "us", "usa", "gb", "gbr"):
+        for code, name in ratings:
+            if name and norm(code) == country:
+                return country[:2], name
+    return None
+
+
+def apple_rating(country, name, series):
+    if country == "fr":
+        system = "fr-movie"
+        name = {"U": "Tout public", "TP": "Tout public", "Tous publics": "Tout public"}.get(name, name)
+        if name in {"10", "12", "16", "18"}:
+            name = "-" + name
+        values = {"Tout public": 0, "-10": 100, "-12": 300, "-16": 375, "-18": 400}
+    elif country == "us":
+        system = "us-tv" if series else "mpaa"
+        labels = ("TV-Y", "TV-Y7", "TV-G", "TV-PG", "TV-14", "TV-MA") if series else ("G", "PG", "PG-13", "R", "NC-17")
+        values = {label: i * 100 for i, label in enumerate(labels, 1)}
+    else:
+        system = "uk-tv" if series else "uk-movie"
+        values = {"Caution": 500} if series else {"U": 100, "PG": 200, "12": 300, "12A": 325, "15": 350, "18": 400}
+    if name in values:
+        return f"{system}|{name}|{values[name]:03d}|".encode()
+
+
+def tv_text(record, field):
+    translations = (record.get("translations") or {}).get(field + "Translations") or []
+    for lang in ("fra", "eng"):
+        for tr in translations:
+            if tr.get("language") == lang and tr.get(field):
+                return tr[field], lang[:2]
+    return record.get(field), None
+
+
+class Catalog:
+    """One batch. Keep credentials and shared series records out of report settings."""
+
+    def __init__(self, config):
+        self.tmdb_token = os.getenv("TMDB_TOKEN") or config.get("tmdb_token")
+        self.tvdb_key = os.getenv("TVDB_API_KEY") or config.get("tvdb_key")
+        self.pin = os.getenv("TVDB_PIN") or config.get("tvdb_pin")
+        self.tvdb_token = None
+        self.cache = {}
+
+    def fetch(self, service, path, **params):
+        if INTERRUPTED:
+            raise InterruptedError()
+        if service == "tvdb":
+            if not self.tvdb_token:
+                body = {"apikey": self.tvdb_key}
+                if self.pin:
+                    body["pin"] = self.pin
+                self.tvdb_token = download("https://api4.thetvdb.com/v4/login", body=body)["data"]["token"]
+            base, token = "https://api4.thetvdb.com/v4/", self.tvdb_token
+        else:
+            base, token = "https://api.themoviedb.org/3/", self.tmdb_token
+        url = base + path + "?" + urlencode(params)
+        if url in self.cache:
+            return self.cache[url]
+        result = download(url, token)
+        if service == "tvdb":
+            result = result["data"]
+        if (path.startswith("search") or (path.startswith("series/") and path.endswith("/extended"))
+                or re.fullmatch(r"tv/\d+", path)):
+            self.cache[url] = result
+        return result
+
+    def tmdb(self, identity):
+        series = bool(identity["episodes"])
+        kind, field, date = ("tv", "name", "first_air_date") if series else ("movie", "title", "release_date")
+        languages = ("fr-FR", "en-US")
+        query = {"query": identity["title"]}
+        if identity["year"]:
+            query["first_air_date_year" if series else "year"] = identity["year"]
+        rows = []
+        for lang in languages:
+            rows.extend(self.fetch("tmdb", f"search/{kind}", language=lang, **query)["results"])
+            if any(title_key(identity["title"]) in (title_key(r.get(field) or ""), title_key(r.get("original_" + field) or ""))
+                   for r in rows):
+                break
+        key = choose_match(rows, identity, lambda r: [r.get(field), r.get("original_" + field)], date)
+        path = f"{kind}/{key}"
+        extras = "credits,images," + ("content_ratings" if series else "release_dates")
+        fr = self.fetch("tmdb", path, language=languages[0], append_to_response=extras,
+                        include_image_language="fr,null,en")
+        en = {}
+        if not all(fr.get(k) for k in (field, date, "overview", "genres")):
+            try:
+                en = self.fetch("tmdb", path, language=languages[1])
+            except OSError:
+                if not fr.get(field):
+                    raise
+        title = fr.get(field) or en.get(field) or identity["title"]
+        posters = (fr.get("images") or {}).get("posters") or []
+        poster = next((p["file_path"] for lang in ("fr", None, "en") for p in posters
+                       if p.get("iso_639_1") == lang and p.get("file_path")), fr.get("poster_path") or en.get("poster_path"))
+        if series:
+            ratings = [(r["iso_3166_1"], r.get("rating")) for r in (fr.get("content_ratings") or {}).get("results", [])]
+        else:
+            ratings = [(r["iso_3166_1"], d.get("certification")) for r in (fr.get("release_dates") or {}).get("results", [])
+                       for d in r.get("release_dates", [])]
+        credits = fr.get("credits") or {}
+        companies = fr.get("networks" if series else "production_companies") or []
+        data = dict(provider="TMDB", language="fr" if fr.get(field) else "en", title=title,
+                    date=fr.get(date) or en.get(date), overview=fr.get("overview") or en.get("overview"),
+                    genres=[g["name"] for g in fr.get("genres") or en.get("genres") or []],
+                    cast=[p["name"] for p in (credits.get("cast") or [])[:15]],
+                    directors=[p["name"] for p in credits.get("crew") or [] if p.get("job") == "Director"],
+                    company=companies[0]["name"] if companies else None, rating=preferred_rating(ratings),
+                    poster="https://image.tmdb.org/t/p/w500/" + poster.lstrip("/") if poster else None)
+        if series:
+            season, number = identity["season"], identity["episodes"][0]
+            endpoint = f"{path}/season/{season}/episode/{number}"
+            ep = self.fetch("tmdb", endpoint, language=languages[0])
+            if (ep.get("season_number"), ep.get("episode_number")) != (season, number):
+                raise LookupError("episode mismatch")
+            english = self.fetch("tmdb", endpoint, language=languages[1]) if not ep.get("overview") or not ep.get("name") else {}
+            data.update(show=title, title=ep.get("name") or english.get("name"), date=ep.get("air_date"),
+                        overview=ep.get("overview") or english.get("overview"),
+                        language="fr" if ep.get("name") else "en")
+        return data
+
+    def tvdb(self, identity):
+        query = {"type": "series", "query": identity["title"]}
+        if identity["year"]:
+            query["year"] = identity["year"]
+        rows = self.fetch("tvdb", "search", **query)
+        def names(row):
+            return [row.get("name"), *(row.get("aliases") or []), *(row.get("translations") or {}).values()]
+        key = choose_match(rows, identity, names, "year")
+        show = self.fetch("tvdb", f"series/{key}/extended", meta="translations")
+        season, number = identity["season"], identity["episodes"][0]
+        page = self.fetch("tvdb", f"series/{key}/episodes/official", season=season, episodeNumber=number, page=0)
+        ep_id = unique_episode(page["episodes"], season, number)
+        ep = self.fetch("tvdb", f"episodes/{ep_id}/extended", meta="translations")
+        if ep.get("seriesId") != key or ep.get("id") != ep_id:
+            raise LookupError("series mismatch")
+        title, lang = tv_text(ep, "name")
+        series, show_lang = tv_text(show, "name")
+        art = [a for a in show.get("artworks") or [] if a.get("type") == 2 and a.get("image")]
+        poster = next((a["image"] for code in ("fra", "fr", None, "eng", "en") for a in art
+                       if a.get("language") == code), show.get("image"))
+        ratings = ep.get("contentRatings") or show.get("contentRatings") or []
+        return dict(provider="TheTVDB", language=lang or show_lang or "original", show=series or identity["title"],
+                    title=title, date=ep.get("aired"), overview=tv_text(ep, "overview")[0],
+                    genres=[g["name"] for g in show.get("genres") or []],
+                    cast=[p["personName"] for p in show.get("characters") or [] if p.get("personName")][:15],
+                    company=(show.get("originalNetwork") or {}).get("name"), poster=poster,
+                    rating=preferred_rating([(r.get("country"), r.get("name")) for r in ratings]))
+
+    def lookup(self, identity):
+        if not identity or len(identity["episodes"]) > 1:
+            return {}, "review filename or multi-episode file"
+        providers = []
+        if identity["episodes"] and self.tvdb_key:
+            providers.append(self.tvdb)
+        if self.tmdb_token:
+            providers.append(self.tmdb)
+        if not providers:
+            return {}, "no catalog credentials configured"
+        reasons = []
+        for provider in providers:
+            try:
+                data = provider(identity)
+                if isinstance(data.get("title"), str) and data["title"].strip():
+                    clean_stem(identity, data)
+                    return data, None
+                reasons.append("missing title")
+            except urllib.error.HTTPError as exc:
+                reasons.append(f"{provider.__name__} HTTP {exc.code}")
+            except LookupError:
+                reasons.append("no unique match")
+            except Exception:
+                # Provider exceptions can contain request details. Never serialize them.
+                reasons.append(f"{provider.__name__} unavailable")
+        return {}, "review metadata: " + ", ".join(reasons)
+
+
+@lru_cache(maxsize=2)
+def poster_bytes(url):
+    if urlsplit(url).scheme != "https" or urlsplit(url).hostname not in {
+        "image.tmdb.org", "artworks.thetvdb.com", "www.thetvdb.com", "thetvdb.com"
+    }:
+        raise ValueError("unexpected poster host")
+    raw = download(url, image=True)
+    if not (raw.startswith(b"\xff\xd8\xff") and raw.endswith(b"\xff\xd9") or raw.startswith(b"\x89PNG\r\n\x1a\n")):
+        raise ValueError("expected JPEG or PNG")
+    return raw
+
+
+def write_tags(path, identity, data, video):
+    from mutagen.mp4 import MP4, MP4Cover, MP4FreeForm
+
+    media = MP4(path)
+    if media.tags is None:
+        media.add_tags()
+    else:
+        media.tags.clear()
+    series = bool(identity["episodes"])
+    media["stik"] = [10 if series else 9]
+    media["hdvd"] = [2 if video.get("width", 0) >= 1800 else int(video.get("width", 0) >= 1200)]
+    media["©nam"] = [data["title"]]
+    if data.get("date"):
+        media["©day"] = [data["date"]]
+    if data.get("overview"):
+        media["desc"] = [data["overview"][:255]]
+        media["ldes"] = [data["overview"]]
+    if data.get("genres"):
+        media["©gen"] = [", ".join(data["genres"])]
+    if series:
+        season, number = identity["season"], identity["episodes"][0]
+        media["tvsh"] = [data["show"]]
+        media["tvsn"], media["tves"] = [season], [number]
+        media["tven"] = [f"S{season:02d}E{number:02d}"]
+        if data.get("company"):
+            media["tvnn"] = [data["company"]]
+    credits = {role: [{"name": name} for name in data[role]] for role in ("cast", "directors") if data.get(role)}
+    if data.get("company") and not series:
+        credits["studio"] = data["company"]
+    if credits:
+        media["----:com.apple.iTunes:iTunMOVI"] = [MP4FreeForm(plistlib.dumps(credits))]
+    if data.get("rating"):
+        code = apple_rating(*data["rating"], series)
+        if code:
+            media["----:com.apple.iTunes:iTunEXTC"] = [MP4FreeForm(code)]
+    if data.get("poster"):
+        try:
+            raw = poster_bytes(data["poster"])
+            fmt = MP4Cover.FORMAT_JPEG if raw.startswith(b"\xff") else MP4Cover.FORMAT_PNG
+            media["covr"] = [MP4Cover(raw, imageformat=fmt)]
+        except Exception:
+            # Missing artwork must not discard otherwise valid catalog tags.
+            pass
+    media.save()
+    saved = MP4(path).tags
+    for key in media.tags:
+        if saved.get(key) != media.tags[key]:
+            raise ValueError(f"tag verification failed for {key}")
+    return "covr" in saved
+
+
+def analyze(job, eff):
+    if "error" in job:
+        raise ValueError(job["error"])
+    if "plan" not in job:
+        meta = ffprobe_json(eff["ffprobe_bin"], job["src"])
+        job.update(meta=meta, plan=apply_quality_policy(build_plan(meta, eff), eff))
+    return job["meta"], job["plan"]
+
+
+def prepare_batch(files, inp, output_dir, eff, previous, catalog):
+    jobs = []
+    uhd = set()
+    if (eff["rename"] or eff["metadata"]) and eff["use_tui"] and sys.stdout.isatty():
+        files = track(files, description="Identifying files…", transient=True)
+    for src in files:
+        if INTERRUPTED:
+            break
+        dst = output_path_for(src, inp, output_dir)
+        job = {"src": src, "dst": dst}
+        jobs.append(job)
+        if not (eff["rename"] or eff["metadata"]):
+            continue
+        entry = previous.get(str(src), {})
+        if eff["resume"] and eff["rename"] and entry.get("renamed") and isinstance(entry.get("dst"), str):
+            saved = Path(entry["dst"])
+            if saved.parent == dst.parent and saved.suffix == ".m4v" and saved.is_file():
+                if skip_existing(src, saved, True, previous):
+                    job["dst"] = saved
+                    if saved.stem.endswith(" 4k"):
+                        uhd.add(title_key(saved.stem[:-3]))
+                    continue
+        if not eff["rename"] and skip_existing(src, dst, eff["resume"], previous):
+            continue
+        try:
+            _, plan = analyze(job, eff)
+            if plan["encoder_key"] == "skip":
+                continue
+            try:
+                identity = identify(src)
+            except (ValueError, TypeError, IndexError):
+                identity = {}
+            data, warning = {}, None
+            if eff["metadata"] and not eff["dry_run"]:
+                data, warning = catalog.lookup(identity)
+            if not identity:
+                warning = "unrecognized filename, keeping original name"
+            plan.update(identity=identity, catalog=data, review=warning)
+            if eff["rename"] and identity:
+                stem = clean_stem(identity, data)
+                if len(stem.encode()) > 240:
+                    plan["review"] = "title too long, keeping original name"
+                    continue
+                job["stem"] = stem
+                if identity["season"] is None and plan["is_4k"]:
+                    uhd.add(title_key(stem))
+        except Exception as exc:
+            job["error"] = str(exc)
+
+    destinations = {}
+    for job in jobs:
+        if "stem" in job:
+            stem, plan, parent = job["stem"], job["plan"], job["dst"].parent
+            if plan["identity"]["season"] is None:
+                if plan["is_4k"]:
+                    stem += " 4k"
+                elif ((plan["video"].get("width") or 0) >= 1800 or plan["video"].get("height") == 1080) and (
+                        title_key(stem) in uhd or (parent / f"{stem} 4k.m4v").is_file()):
+                    stem += " 1080p"
+            job["dst"] = parent / f"{stem}.m4v"
+        if eff["rename"] and "error" not in job and job.get("plan", {}).get("encoder_key") != "skip":
+            key = unicodedata.normalize("NFC", str(job["dst"])).casefold()
+            other = destinations.setdefault(key, job)
+            if other is not job:
+                other["error"] = job["error"] = f"destination collision: {job['dst']}"
+    return jobs
+
+
+def skip_job(job, eff, previous):
+    return "error" not in job and skip_existing(job["src"], job["dst"], eff["resume"], previous)
+
+
+def preview_note(job, eff):
+    note = job.get("plan", {}).get("review")
+    if eff["metadata"]:
+        note = (note + " · " if note else "") + "catalog lookup deferred"
+    return note or ""
+
+
 def state_file(root: Path) -> Path:
     return root / f"{APP_NAME}.state.json"
 
@@ -617,9 +1054,15 @@ def planned_audio(plan: dict, eff: dict):
 
 def append_audio_metadata_args(cmd: List[str], plan: Dict[str, Any], eff: Dict[str, Any]) -> None:
     for i, (lang, _, channels) in enumerate(planned_audio(plan, eff)):
+        title = audio_title(lang, channels == 2, channels)
+        if eff.get("metadata"):
+            language = "Français" if lang == "fra" else "English"
+            layout = {2: "Stéréo" if lang == "fra" else "Stereo", 6: "5.1", 8: "7.1"}[channels]
+            title = f"{language} · {layout}"
+            cmd += [f"-metadata:s:a:{i}", f"handler_name={title}"]
         cmd += [
             f"-metadata:s:a:{i}", f"language={lang}",
-            f"-metadata:s:a:{i}", f"title={audio_title(lang, channels == 2, channels)}",
+            f"-metadata:s:a:{i}", f"title={title}",
             f"-disposition:a:{i}", "default" if i == 0 else "0",
         ]
 
@@ -862,7 +1305,7 @@ def _duration_seconds(value: Any) -> Optional[float]:
 def output_duration_error(src_meta: dict, out_meta: dict, plan=None, eff=None) -> Optional[str]:
     fallback = _duration_seconds((src_meta.get("format") or {}).get("duration"))
     streams = out_meta.get("streams", [])
-    video = [s for s in streams if s.get("codec_type") == "video"]
+    video = [s for s in streams if s.get("codec_type") == "video" and not disp_of(s).get("attached_pic")]
     audio = [s for s in streams if s.get("codec_type") == "audio"]
     if len(video) != 1:
         return f"expected one video stream, found {len(video)}"
@@ -902,6 +1345,8 @@ def convert_one(src: Path, dst: Path, eff: Dict[str, Any], audio_codec: str,
     """Process single MKV file. Returns result dict."""
     started = time.time()
     row: Dict[str, Any] = {"src": str(src), "ts_start": now_iso(), "dst": str(dst)}
+    if eff.get("rename"):
+        row["renamed"] = True
     progress = ConversionProgress()
     previous_output = destination_id(dst)
     stage = "planning"
@@ -946,7 +1391,8 @@ def convert_one(src: Path, dst: Path, eff: Dict[str, Any], audio_codec: str,
                                                  plan, audio_codec, eff)
             row["commands"] = [{"stage": c["stage"], "argv": c["argv"]} for c in commands]
             append_log(lfile, {"event": "planned", **row})
-            update_file_state(sfile, src, dst, FileState.RUNNING, {"previous_output": previous_output})
+            update_file_state(sfile, src, dst, FileState.RUNNING,
+                              {"previous_output": previous_output, "renamed": bool(eff.get("rename"))})
             append_log(lfile, {"event": "running", "src": str(src), "dst": str(dst),
                                "command_count": len(commands)})
 
@@ -970,7 +1416,31 @@ def convert_one(src: Path, dst: Path, eff: Dict[str, Any], audio_codec: str,
             error = output_duration_error(meta, probe_out, plan, eff)
             if error:
                 raise RuntimeError(error)
-            warnings = []
+            warnings = [plan["review"]] if plan.get("review") else []
+            if eff.get("metadata"):
+                data = plan.get("catalog")
+                row.update(metadata_status="review", artwork=False)
+                if data:
+                    stage = "metadata"
+                    tagged = Path(work) / "tagged.m4v"
+                    try:
+                        # Keep a verified fallback even if tagging or revalidation fails.
+                        if len(commands) > 1:
+                            commands[0]["output"].unlink(missing_ok=True)
+                        shutil.copyfile(candidate, tagged)
+                        artwork = write_tags(tagged, plan["identity"], data, plan["video"])
+                        checked = ffprobe_json(eff["ffprobe_bin"], tagged)
+                        if output_duration_error(meta, checked, plan, eff):
+                            raise ValueError("tagged stream validation failed")
+                        if artwork and not any(disp_of(s).get("attached_pic") for s in checked["streams"]):
+                            raise ValueError("poster missing")
+                        row.update(metadata_status="tagged", provider=data["provider"],
+                                   metadata_language=data["language"], artwork=artwork)
+                        candidate = tagged
+                        if not artwork:
+                            warnings.append("poster unavailable, review artwork")
+                    except Exception:
+                        warnings.append("tagging failed, kept verified untagged media")
             if not any(plan["audio"].values()):
                 warnings.append("no selected audio streams, output is silent")
             if any(s.get("codec_type") == "data" for s in probe_out.get("streams", [])):
@@ -992,7 +1462,8 @@ def convert_one(src: Path, dst: Path, eff: Dict[str, Any], audio_codec: str,
         row.update(status=status, error=str(exc), failed_stage=stage)
 
     row.update(elapsed_sec=round(time.time() - started, 2), ts_end=now_iso())
-    extra = {key: row[key] for key in ("error", "failed_stage", "returncode") if key in row}
+    extra = {key: row[key] for key in ("error", "failed_stage", "returncode", "renamed", "metadata_status",
+                                      "provider", "metadata_language", "artwork", "warning") if key in row}
     if row["status"] != FileState.DONE:
         extra["previous_output"] = previous_output
     update_file_state(sfile, src, dst, row["status"], extra)
@@ -1077,7 +1548,11 @@ def effective_settings(args, cfg: Dict[str, Any]) -> Dict[str, Any]:
     mp4_chapters = args.mp4_chapters if args.mp4_chapters is not None else cfg_get(cfg, "behavior", "mp4_chapters", "drop")
     map_metadata = as_bool(args.map_metadata if args.map_metadata is not None else cfg_get(cfg, "behavior", "map_metadata", False), False)
     use_tui = not args.plain and as_bool(cfg_get(cfg, "report", "tui", True), True)
-    return {"output_dir": output_dir, "ffmpeg_bin": ffmpeg_bin, "ffprobe_bin": ffprobe_bin, "recursive": recursive, "resume": resume, "dry_run": args.dry_run, "vt_quality": vt_quality, "vt_quality_sdr_1080p": vt_quality_sdr_1080p, "vt_quality_sdr_4k": vt_quality_sdr_4k, "vt_quality_hdr": vt_quality_hdr, "sdr_deband": sdr_deband, "x265_preset": x265_preset, "x265_crf_hdr": x265_crf_hdr, "sdr_encoder": sdr_encoder, "hdr_encoder": hdr_encoder, "dovi_policy": dovi_policy, "force_encoder": force_encoder, "audio_mode": audio_mode, "subtitle_mode": subtitle_mode, "keep_audio_langs": keep_audio_langs, "keep_sub_langs": keep_sub_langs, "audio_vfq_policy": audio_vfq_policy, "sub_vfq_policy": sub_vfq_policy, "allow_sdh_fallback": allow_sdh_fallback, "console_style": console_style, "write_json": write_json, "write_jsonl": write_jsonl, "report_filename": report_filename, "mp4_chapters": mp4_chapters, "map_metadata": map_metadata, "use_tui": use_tui}
+    rename = args.rename or as_bool(cfg_get(cfg, "behavior", "rename", False))
+    metadata = args.metadata or as_bool(cfg_get(cfg, "behavior", "metadata", False))
+    if metadata:
+        map_metadata = False
+    return {"rename": rename, "metadata": metadata, "output_dir": output_dir, "ffmpeg_bin": ffmpeg_bin, "ffprobe_bin": ffprobe_bin, "recursive": recursive, "resume": resume, "dry_run": args.dry_run, "vt_quality": vt_quality, "vt_quality_sdr_1080p": vt_quality_sdr_1080p, "vt_quality_sdr_4k": vt_quality_sdr_4k, "vt_quality_hdr": vt_quality_hdr, "sdr_deband": sdr_deband, "x265_preset": x265_preset, "x265_crf_hdr": x265_crf_hdr, "sdr_encoder": sdr_encoder, "hdr_encoder": hdr_encoder, "dovi_policy": dovi_policy, "force_encoder": force_encoder, "audio_mode": audio_mode, "subtitle_mode": subtitle_mode, "keep_audio_langs": keep_audio_langs, "keep_sub_langs": keep_sub_langs, "audio_vfq_policy": audio_vfq_policy, "sub_vfq_policy": sub_vfq_policy, "allow_sdh_fallback": allow_sdh_fallback, "console_style": console_style, "write_json": write_json, "write_jsonl": write_jsonl, "report_filename": report_filename, "mp4_chapters": mp4_chapters, "map_metadata": map_metadata, "use_tui": use_tui}
 
 
 def print_effective_config(eff: Dict[str, Any], config_path: Path) -> None:
@@ -1116,7 +1591,7 @@ def summarize(results: List[Dict[str, Any]], report_path: Optional[Path], consol
             c.print(dt)
         if warnings:
             text = "\n".join(f"- {Path(r['src']).name}: {r['warning']}" for r in warnings)
-            c.print(Panel(text, title="Warnings", border_style="red"))
+            c.print(Panel(Text(text), title="Warnings", border_style="red"))
         if report_path:
             c.print(Panel(str(report_path), title="JSON report written", border_style="green"))
     else:
@@ -1124,6 +1599,8 @@ def summarize(results: List[Dict[str, Any]], report_path: Optional[Path], consol
         print(f"Files scanned: {total}")
         print(f"Converted: {converted} | Skipped: {skipped} | Failed: {failed}")
         print(f"DOVI files: {len(dovi)} | DOVI -> VT10: {len(dovi_vt)}")
+        for row in warnings:
+            print(f"WARNING: {row['src']}: {row['warning']}")
         if report_path:
             print(f"JSON report written: {report_path}")
 
@@ -1146,7 +1623,7 @@ def write_reports(root: Path, results: List[Dict[str, Any]], eff: Dict[str, Any]
 
 # ──────────────────────── Dashboards (Rich-based) ────────────────────────
 
-def run_dry_run_recap(inp_root: Path, files: List[Path], output_dir: Optional[Path], eff: Dict[str, Any], prev_files: dict):
+def run_dry_run_recap(jobs, eff, prev_files):
     """Synchronous analysis of all files followed by a detailed Rich Table recap."""
     console = Console()
     results = []
@@ -1159,21 +1636,20 @@ def run_dry_run_recap(inp_root: Path, files: List[Path], output_dir: Optional[Pa
         console=console,
         transient=True,
     ) as progress:
-        task = progress.add_task("Analyzing files...", total=len(files))
-        for src in files:
+        task = progress.add_task("Analyzing files...", total=len(jobs))
+        for job in jobs:
             if INTERRUPTED:
                 return 130
-            dst = output_path_for(src, inp_root, output_dir)
+            src, dst = job["src"], job["dst"]
             try:
-                if skip_existing(src, dst, eff["resume"], prev_files):
-                    results.append({"src": src, "status": FileState.SKIPPED_EXISTS})
+                if skip_job(job, eff, prev_files):
+                    results.append({"src": src, "dst": dst, "status": FileState.SKIPPED_EXISTS})
                 else:
-                    meta = ffprobe_json(eff["ffprobe_bin"], src)
-                    plan = apply_quality_policy(build_plan(meta, eff), eff)
+                    _, plan = analyze(job, eff)
                     status = FileState.SKIPPED_DOVI if plan["encoder_key"] == "skip" else "planned"
-                    results.append({"src": src, "plan": plan, "status": status})
+                    results.append({"src": src, "dst": dst, "plan": plan, "status": status, "note": preview_note(job, eff)})
             except Exception as e:
-                results.append({"src": src, "error": str(e), "status": "failed"})
+                results.append({"src": src, "dst": dst, "error": str(e), "status": "failed"})
             progress.advance(task)
 
     # Build Grouped Summary
@@ -1218,16 +1694,18 @@ def run_dry_run_recap(inp_root: Path, files: List[Path], output_dir: Optional[Pa
     table.add_column("Notes", ratio=1)
 
     for r in results:
-        base = r["src"].name
+        base = escape(r["src"].name)
+        if eff["rename"]:
+            base += f" → {escape(r['dst'].name)}"
         if r["status"] == "failed":
-            table.add_row(base, "[red]PROBE FAILED[/]", "-", "-", r["error"])
+            table.add_row(base, "[red]FAILED[/]", "-", "-", Text(r["error"]))
         elif r["status"] == "skipped_exists":
             table.add_row(base, "-", "-", "-", "[yellow]SKIP: Exists[/]")
         elif r["status"] == FileState.SKIPPED_DOVI:
             table.add_row(base, r["plan"]["classification"], "-", "-", "[yellow]SKIP: DOVI policy[/]")
         else:
             p = r["plan"]
-            notes = []
+            notes = [r["note"]] if r["note"] else []
             if p.get("has_dovi"): notes.append("DOVI")
             if p.get("dovi_profile") == 5: notes.append("Profile 5")
             if p.get("dovi_conversion"): notes.append("libplacebo")
@@ -1245,9 +1723,7 @@ def run_dry_run_recap(inp_root: Path, files: List[Path], output_dir: Optional[Pa
     console.print("\n[bold green]DRY-RUN FINISHED.[/] Re-run without --dry-run to start conversion.\n")
     return 1 if any(r["status"] == FileState.FAILED for r in results) else 0
 
-def run_conversion_dashboard(inp_root: Path, files: List[Path], output_dir: Optional[Path],
-                             root: Path, sfile: Path, lfile: Path, eff: Dict[str, Any],
-                             audio_codec: str, prev_files: Dict[str, Any]) -> int:
+def run_conversion_dashboard(jobs, root, sfile, lfile, eff, audio_codec, prev_files):
     """Live dashboard showing per-file progress, speed, and status."""
     console = Console()
     failures = 0
@@ -1255,13 +1731,12 @@ def run_conversion_dashboard(inp_root: Path, files: List[Path], output_dir: Opti
     
     # Pre-filter files based on resume/exists logic to get accurate total
     queue = []
-    for src in files:
-        dst = output_path_for(src, inp_root, output_dir)
-        if skip_existing(src, dst, eff["resume"], prev_files):
+    for job in jobs:
+        src, dst = job["src"], job["dst"]
+        if skip_job(job, eff, prev_files):
             results.append({"src": str(src), "dst": str(dst), "status": FileState.SKIPPED_EXISTS})
             continue
-            
-        queue.append((src, dst))
+        queue.append(job)
 
     if not queue:
         console.print("[yellow]All files already processed or skipped.[/]")
@@ -1270,12 +1745,13 @@ def run_conversion_dashboard(inp_root: Path, files: List[Path], output_dir: Opti
     total_files = len(queue)
     
     with Live(console=console, refresh_per_second=4, vertical_overflow="visible") as live:
-        for i, (src, dst) in enumerate(queue, 1):
+        for i, job in enumerate(queue, 1):
             if INTERRUPTED: break
+            src, dst = job["src"], job["dst"]
             
             # Setup initial display for this file
             current_status = {
-                "file": src.name, 
+                "file": escape(src.name),
                 "fps": 0.0, 
                 "speed": 0.0, 
                 "strategy": "Analyzing...", 
@@ -1296,8 +1772,7 @@ def run_conversion_dashboard(inp_root: Path, files: List[Path], output_dir: Opti
             live.update(render_layout())
             
             try:
-                meta = ffprobe_json(eff["ffprobe_bin"], src)
-                plan = apply_quality_policy(build_plan(meta, eff), eff)
+                meta, plan = analyze(job, eff)
                 conversion = " via libplacebo" if plan.get("dovi_conversion") else ""
                 current_status["strategy"] = f"{plan['classification']} -> {plan['encoder_key']}{conversion}"
                 live.update(render_layout())
@@ -1314,12 +1789,12 @@ def run_conversion_dashboard(inp_root: Path, files: List[Path], output_dir: Opti
                     failures += 1
                     live.console.print(f"FAILED: {src.name}: {row['error']}", style="red", markup=False)
                 elif row.get("status") == FileState.DONE:
-                    live.console.print(f"[green]DONE:[/] {src.name} -> {Path(dst).name}")
+                    live.console.print(f"DONE: {src.name} -> {dst.name}", style="green", markup=False)
 
             except Exception as exc:
                 failures += 1
                 results.append({"src": str(src), "dst": str(dst), "status": FileState.FAILED, "error": str(exc)})
-                live.console.print(f"[red]FAILED:[/] {src.name}: {exc}")
+                live.console.print(f"FAILED: {src.name}: {exc}", style="red", markup=False)
 
     # Final Summary
     report_path = write_reports(root, results, eff)
@@ -1341,6 +1816,8 @@ def main() -> int:
     parser.add_argument("--recursive", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--rename", action="store_true", help="Clean movie and episode filenames without moving folders")
+    parser.add_argument("--metadata", action="store_true", help="Fetch French-first metadata, embed posters and simplify audio labels")
     parser.add_argument("--plain", action="store_true", help="Use plain terminal output instead of TUI")
     parser.add_argument("--ffmpeg-bin", default=None)
     parser.add_argument("--ffprobe-bin", default=None)
@@ -1404,31 +1881,38 @@ def main() -> int:
     if not files:
         print("No MKV files found", file=sys.stderr); return 1
 
-    # 1. DRY-RUN RECAP (Beautiful Table)
+    providers = cfg.get("providers", {})
+    if eff["metadata"] and not isinstance(providers, dict):
+        print("Configuration error: use a [providers] table", file=sys.stderr)
+        return 2
+    catalog = Catalog(providers) if eff["metadata"] and not eff["dry_run"] else None
+    jobs = prepare_batch(files, inp, output_dir, eff, prev_files, catalog)
+    if INTERRUPTED:
+        return 130
     if eff["dry_run"] and eff["use_tui"]:
-        return run_dry_run_recap(inp, files, output_dir, eff, prev_files)
+        return run_dry_run_recap(jobs, eff, prev_files)
 
-    # 2. TUI DASHBOARD (Live Progress)
-    if eff["use_tui"] and not args.plain:
-        return run_conversion_dashboard(inp, files, output_dir, root, sfile, lfile, eff, args.audio_codec, prev_files)
+    if eff["use_tui"]:
+        return run_conversion_dashboard(jobs, root, sfile, lfile, eff, args.audio_codec, prev_files)
 
     # 3. PLAIN MODE (Legacy / Automation)
     failures = 0
     results = []
-    for src in files:
+    for job in jobs:
         if INTERRUPTED: break
-        dst = output_path_for(src, inp, output_dir)
-        if skip_existing(src, dst, eff["resume"], prev_files):
+        src, dst = job["src"], job["dst"]
+        if skip_job(job, eff, prev_files):
             results.append({"src": str(src), "dst": str(dst), "status": FileState.SKIPPED_EXISTS})
             print(f"SKIP existing: {dst}")
             continue
 
         try:
-            meta = ffprobe_json(eff["ffprobe_bin"], src)
-            plan = apply_quality_policy(build_plan(meta, eff), eff)
+            meta, plan = analyze(job, eff)
             for line in report_lines(src, dst, plan, eff): print(line)
 
             if eff["dry_run"]:
+                if preview_note(job, eff):
+                    print("  " + preview_note(job, eff))
                 if plan["encoder_key"] == "skip":
                     print("  SKIP: DOVI policy")
                     results.append({"src": str(src), "dst": str(dst), "status": FileState.SKIPPED_DOVI})

@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.3] - 2026-12-20
+
+### Added
+
+- Optional offline `--rename` for movie years, UHD and companion HD versions, and season and episode numbers (#47).
+- Optional `--metadata` with French-first TMDB and TheTVDB lookup, embedded artwork and Apple-compatible tags without Subler (#48, #49).
+- Localized audio labels for selected stereo, 5.1 and 7.1 tracks during encoding and subtitle remuxing (#50).
+- Localized destination tracking, collision checks and review warnings. Failed tagging keeps the verified conversion (#51).
+- A guide to obtaining provider access and saving credentials in a private configuration. The distributed template contains only empty provider fields.
+
 ## [1.2] - 2026-12-20
 
 ### Changed

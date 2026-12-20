@@ -15,7 +15,7 @@ Main goals:
 
 ## Current Video Policy
 
-Default encoding policy in `v1.2`
+Default encoding policy in `v1.3`
 
 | Source type | Default action |
 |---|---|
@@ -74,7 +74,7 @@ This tool is designed specifically for **macOS**.
 - **Python 3.11+** (using `uv` is recommended to run the script).
 - **FFmpeg & FFprobe**: Must be installed with VideoToolbox support.
 - **MoltenVK/Vulkan runtime**: Required only for Dolby Vision Profile 5 conversion via FFmpeg `libplacebo`.
-- **Rich**: Handles terminal formatting (installed automatically via `uv`).
+- **Python packages**: uv installs Rich, GuessIt and Mutagen from the script header.
 
 ```bash
 brew install ffmpeg
@@ -108,12 +108,97 @@ Clone the repository and set up your configuration:
 git clone https://github.com/ben0a/mkv_curator.git
 cd mkv_curator
 
-# Recommended: setup the default config folder
+# Create a private copy without replacing an existing configuration
 mkdir -p ~/.config/mkv_curator
-cp -n config.example.toml ~/.config/mkv_curator/config.toml
+if [ ! -e ~/.config/mkv_curator/config.toml ]; then
+  cp config.example.toml ~/.config/mkv_curator/config.toml
+fi
+chmod 600 ~/.config/mkv_curator/config.toml
 ```
 
 You can also pass a custom file with `--config`. The app checks `--ffmpeg-bin` and `--ffprobe-bin` first, then the matching `[paths]` settings, then `ffmpeg` and `ffprobe` on PATH. When upgrading, remove obsolete binary paths or replace them with working executables. Existing state files remain readable.
+
+## Library naming and embedded metadata
+
+Both options are off by default. Try a read-only preview first. It shows local names and defers all online lookups, so the final French titles can differ. [Set up a provider](#one-time-provider-setup) before your first conversion with `--metadata`.
+
+```sh
+uv run mkv_curator.py --input "/path/to/library" --recursive --rename --metadata --dry-run
+uv run mkv_curator.py --input "/path/to/library" --recursive --rename --metadata
+```
+
+| Flags | Output |
+|---|---|
+| `--rename` | Clean filenames from the source name and video dimensions. Works offline. |
+| `--metadata` | Keep the original stem. Look up catalog tags and artwork, and label selected tracks such as `Français · 5.1` and `English · Stereo`. |
+| Both | Prefer the matched French title, then English, then the cleaned source title. |
+
+Set `rename = true` or `metadata = true` under `[behavior]` to enable either option by default. Existing folders are preserved. For example, a release folder remains a release folder even when its output filename changes.
+
+- `Example.Movie.2026.MULTi.1080p.WEB-DL.mkv` becomes `Example Movie (2026).m4v`. UHD movies get `4k`. A Full HD companion gets `1080p` if the UHD edition is in the batch or a matching `4k.m4v` exists beside the output. Existing files are never renamed.
+- `Example.Show.2025.S02E04.2160p.mkv` becomes `Example Show 2025 S02E04.m4v`. Episode titles live in the tags. Multi-episode files keep all episode numbers and are flagged for manual metadata review.
+- A batch that produces duplicate destination names in the same folder flags both files before encoding. Use the same flags and `--resume` to skip existing localized outputs, even offline.
+
+### One-time provider setup
+
+**Start with TMDB alone for both movies and episodes.** MKV Curator ships without credentials. Conversion, local renaming and dry runs need no provider account.
+
+#### Get a TMDB read token
+
+1. Sign in to [The Movie Database](https://www.themoviedb.org/) and open [Settings → API](https://www.themoviedb.org/settings/api).
+2. If you have no API access yet, request it, accept the terms and complete the application for your use case.
+3. On the API settings page, copy the **API Read Access Token**. The shorter v3 API key will not work here. Paste only the token into `tmdb_token` below. The script adds the Bearer prefix.
+
+#### Optional TheTVDB access for episodes
+
+TheTVDB issues v4 keys **per project**. A subscription PIN alone cannot authorize MKV Curator. If you are an individual user without an authorized project key, leave both TVDB fields empty. The script will use TMDB for episodes.
+
+1. Developers can review [TheTVDB API access options](https://thetvdb.com/api-information) and apply for v4 access for their project.
+2. Once approved, open [Dashboard → Account → API Keys](https://www.thetvdb.com/dashboard/account/apikey) and copy the authorized **v4 API key** into `tvdb_key`.
+3. For a [subscriber-supported key](https://github.com/thetvdb/v4-api), sign in to TheTVDB and get your subscriber PIN from your account's Subscription page. Put it in `tvdb_pin`. Leave it blank for a key that does not require a PIN.
+
+When configured, TheTVDB is tried first for episodes in aired order. TMDB is the fallback if available.
+
+#### Save credentials privately
+
+After [installation](#installation), open your own configuration in a local editor.
+
+```sh
+nano ~/.config/mkv_curator/config.toml
+```
+
+Find the existing `[providers]` section, or append it once if upgrading from an older version. Replace the empty strings only in your private copy. Keep the quotes and leave unused fields empty.
+
+```toml
+[providers]
+tmdb_token = ""
+tvdb_key = ""
+tvdb_pin = ""
+```
+
+Keep the file outside the repository. Never put credentials in `config.example.toml`, source code, issues, screenshots or pull requests. If a credential is exposed, revoke it with the provider and replace it locally. You can also supply `TMDB_TOKEN`, `TVDB_API_KEY` and `TVDB_PIN` through the environment. Nonempty environment values override the corresponding TOML fields.
+
+#### Check a real lookup
+
+Use one identifiable MKV and a fresh output directory so an existing output does not cause a skip.
+
+```sh
+uv run mkv_curator.py --input "/path/to/movie.mkv" --output-dir "$HOME/Movies/Curator-test" --rename --metadata
+```
+
+Open `mkv_curator_report.json` in that output directory. Look for `"metadata_status": "tagged"`, the provider name and `"artwork": true`. If the status is `review`, check the warning. HTTP 401 or 403 usually means the credential or its permissions need attention. Neither `--dry-run` nor `--print-effective-config` authenticates with a provider.
+
+The script runs without Subler. Catalog requests use the parsed title, year and episode identifiers. Media files are processed locally. Provider settings are excluded from effective configuration, state, logs and reports.
+
+Movie and series matches require a unique normalized title and the source year when known. The script prefers French data and fills gaps from English. It embeds available titles, summaries, dates, genres, credits, ratings, show information and posters. `--metadata` overrides `map_metadata` to discard release tags. It labels the existing tracks without changing the configured track selection.
+
+An uncertain match, missing token or service failure keeps the conversion and adds a review warning. If tagging or the second media check fails, the verified untagged file is published. Allow temporary space for a second copy. Reports include `metadata_status`, `provider`, `metadata_language` and `artwork` as applicable. Existing outputs are skipped, so a later run will not retag an existing file in place.
+
+### Credits
+
+This product uses the [TMDB API](https://www.themoviedb.org/) but is not endorsed or certified by TMDB. Metadata provided by [TheTVDB](https://thetvdb.com/). Follow each provider's terms for your use of data and images.
+
+The project source remains MIT licensed. uv installs [GuessIt](https://github.com/guessit-io/guessit) (LGPL-3.0-or-later) and [Mutagen](https://github.com/quodlibet/mutagen) (GPL-2.0-or-later) separately. Their licenses apply to those packages. Review redistribution obligations before bundling dependencies.
 
 ## Quick start
 
@@ -222,11 +307,11 @@ Failure reports include the stage and a bounded tail of FFmpeg diagnostics. Inte
 Run the fast tests with Python 3.11 or newer and uv.
 
 ```sh
-uv run --no-project --with 'rich>=13.9.0' python -m unittest
+uv run --no-project --with 'rich>=13.9.0' --with 'guessit>=4.5.5,<5' --with 'mutagen>=1.48.1,<2' python -m unittest
 ```
 
-The optional macOS checks generate disposable media and exercise VideoToolbox, x265, sparse subtitles, failed remuxes, Ctrl+C and the libplacebo runtime. They need FFmpeg with libx264, libx265 and libplacebo, FFprobe, MoltenVK and `pgrep`. They do not measure the visual fidelity of Dolby Vision footage.
+The optional macOS checks generate disposable media and exercise VideoToolbox, x265, sparse subtitles, failed remuxes, Ctrl+C and the libplacebo runtime. They need FFmpeg with libx264, libx265 and libplacebo, FFprobe, MoltenVK and `pgrep`. They do not measure the visual fidelity of Dolby Vision footage. Catalog responses in tests are simulated. Tests generate real tagged files, check embedded posters, and compare decoded frames and audio before and after tagging.
 
 ```sh
-uv run --no-project --with 'rich>=13.9.0' python -m unittest -v media_checks
+uv run --no-project --with 'rich>=13.9.0' --with 'guessit>=4.5.5,<5' --with 'mutagen>=1.48.1,<2' python -m unittest -v media_checks
 ```
