@@ -304,7 +304,7 @@ Failure reports include the stage and a bounded tail of FFmpeg diagnostics. Inte
 
 ## Testing
 
-Run the fast tests with Python 3.11 or newer and uv.
+Run the fast tests in `tests/` from the repository root with Python 3.11 or newer and uv.
 
 ```sh
 uv run --no-project --with 'rich>=13.9.0' --with 'guessit>=4.5.5,<5' --with 'mutagen>=1.48.1,<2' python -m unittest
@@ -313,5 +313,5 @@ uv run --no-project --with 'rich>=13.9.0' --with 'guessit>=4.5.5,<5' --with 'mut
 The optional macOS checks generate disposable media and exercise VideoToolbox, x265, sparse subtitles, failed remuxes, Ctrl+C and the libplacebo runtime. They need FFmpeg with libx264, libx265 and libplacebo, FFprobe, MoltenVK and `pgrep`. They do not measure the visual fidelity of Dolby Vision footage. Catalog responses in tests are simulated. Tests generate real tagged files, check embedded posters, and compare decoded frames and audio before and after tagging.
 
 ```sh
-uv run --no-project --with 'rich>=13.9.0' --with 'guessit>=4.5.5,<5' --with 'mutagen>=1.48.1,<2' python -m unittest -v media_checks
+uv run --no-project --with 'rich>=13.9.0' --with 'guessit>=4.5.5,<5' --with 'mutagen>=1.48.1,<2' python -m unittest -v tests.media_checks
 ```

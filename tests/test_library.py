@@ -39,7 +39,7 @@ class NamingTests(unittest.TestCase):
             return out.getvalue()
 
     def test_release_template_has_only_empty_provider_settings(self):
-        template = Path(__file__).with_name("config.example.toml")
+        template = Path(__file__).resolve().parents[1] / "config.example.toml"
         providers = tomllib.loads(template.read_text())["providers"]
         self.assertEqual(set(providers), set(self.credentials))
         self.assertTrue(all(value == "" for value in providers.values()))
