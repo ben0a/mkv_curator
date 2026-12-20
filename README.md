@@ -108,16 +108,19 @@ Clone the repository and set up your configuration:
 git clone https://github.com/ben0a/mkv_curator.git
 cd mkv_curator
 
-# Recommended: setup the default config folder
+# Create a private copy without replacing an existing configuration
 mkdir -p ~/.config/mkv_curator
-cp -n config.example.toml ~/.config/mkv_curator/config.toml
+if [ ! -e ~/.config/mkv_curator/config.toml ]; then
+  cp config.example.toml ~/.config/mkv_curator/config.toml
+fi
+chmod 600 ~/.config/mkv_curator/config.toml
 ```
 
 You can also pass a custom file with `--config`. The app checks `--ffmpeg-bin` and `--ffprobe-bin` first, then the matching `[paths]` settings, then `ffmpeg` and `ffprobe` on PATH. When upgrading, remove obsolete binary paths or replace them with working executables. Existing state files remain readable.
 
 ## Library naming and embedded metadata
 
-Both options are off by default. Try a read-only preview first. It shows local names and defers all online lookups, so the final French titles can differ.
+Both options are off by default. Try a read-only preview first. It shows local names and defers all online lookups, so the final French titles can differ. [Set up a provider](#one-time-provider-setup) before your first conversion with `--metadata`.
 
 ```sh
 uv run mkv_curator.py --input "/path/to/library" --recursive --rename --metadata --dry-run
@@ -138,13 +141,52 @@ Set `rename = true` or `metadata = true` under `[behavior]` to enable either opt
 
 ### One-time provider setup
 
-For online matching, add only the credentials you use to your **private** `~/.config/mkv_curator/config.toml` file. Keep this file outside Git and restrict its permissions with `chmod 600 ~/.config/mkv_curator/config.toml`. Environment variables take precedence.
+**Start with TMDB alone for both movies and episodes.** MKV Curator ships without credentials. Conversion, local renaming and dry runs need no provider account.
 
-| Private setting under `[providers]` | Environment | Purpose |
-|---|---|---|
-| `tmdb_token` | `TMDB_TOKEN` | [TMDB API Read Access Token](https://www.themoviedb.org/settings/api) for movies and fallback episode lookup |
-| `tvdb_key` | `TVDB_API_KEY` | [TheTVDB v4 API key](https://www.thetvdb.com/dashboard/account/apikey) for episodes in aired order |
-| `tvdb_pin` | `TVDB_PIN` | Subscriber PIN only for user-supported keys. [Access terms](https://github.com/thetvdb/v4-api) may require a subscription. |
+#### Get a TMDB read token
+
+1. Sign in to [The Movie Database](https://www.themoviedb.org/) and open [Settings → API](https://www.themoviedb.org/settings/api).
+2. If you have no API access yet, request it, accept the terms and complete the application for your use case.
+3. On the API settings page, copy the **API Read Access Token**. The shorter v3 API key will not work here. Paste only the token into `tmdb_token` below. The script adds the Bearer prefix.
+
+#### Optional TheTVDB access for episodes
+
+TheTVDB issues v4 keys **per project**. A subscription PIN alone cannot authorize MKV Curator. If you are an individual user without an authorized project key, leave both TVDB fields empty. The script will use TMDB for episodes.
+
+1. Developers can review [TheTVDB API access options](https://thetvdb.com/api-information) and apply for v4 access for their project.
+2. Once approved, open [Dashboard → Account → API Keys](https://www.thetvdb.com/dashboard/account/apikey) and copy the authorized **v4 API key** into `tvdb_key`.
+3. For a [subscriber-supported key](https://github.com/thetvdb/v4-api), sign in to TheTVDB and get your subscriber PIN from your account's Subscription page. Put it in `tvdb_pin`. Leave it blank for a key that does not require a PIN.
+
+When configured, TheTVDB is tried first for episodes in aired order. TMDB is the fallback if available.
+
+#### Save credentials privately
+
+After [installation](#installation), open your own configuration in a local editor.
+
+```sh
+nano ~/.config/mkv_curator/config.toml
+```
+
+Find the existing `[providers]` section, or append it once if upgrading from an older version. Replace the empty strings only in your private copy. Keep the quotes and leave unused fields empty.
+
+```toml
+[providers]
+tmdb_token = ""
+tvdb_key = ""
+tvdb_pin = ""
+```
+
+Keep the file outside the repository. Never put credentials in `config.example.toml`, source code, issues, screenshots or pull requests. If a credential is exposed, revoke it with the provider and replace it locally. You can also supply `TMDB_TOKEN`, `TVDB_API_KEY` and `TVDB_PIN` through the environment. Nonempty environment values override the corresponding TOML fields.
+
+#### Check a real lookup
+
+Use one identifiable MKV and a fresh output directory so an existing output does not cause a skip.
+
+```sh
+uv run mkv_curator.py --input "/path/to/movie.mkv" --output-dir "$HOME/Movies/Curator-test" --rename --metadata
+```
+
+Open `mkv_curator_report.json` in that output directory. Look for `"metadata_status": "tagged"`, the provider name and `"artwork": true`. If the status is `review`, check the warning. HTTP 401 or 403 usually means the credential or its permissions need attention. Neither `--dry-run` nor `--print-effective-config` authenticates with a provider.
 
 The script runs without Subler. Catalog requests use the parsed title, year and episode identifiers. Media files are processed locally. Provider settings are excluded from effective configuration, state, logs and reports.
 

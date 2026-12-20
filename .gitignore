@@ -77,7 +77,7 @@ logs/
 tasks/
 
 # Personal configs (if any)
-/config.toml
+config.toml
 personal/
 private/
 

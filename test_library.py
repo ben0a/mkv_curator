@@ -2,13 +2,19 @@ import contextlib
 import io
 import json
 import os
+import secrets
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 import mkv_curator as app
+
+
+def synthetic_credentials():
+    return {name: secrets.token_hex(16) for name in ("tmdb_token", "tvdb_key", "tvdb_pin")}
 
 
 class NamingTests(unittest.TestCase):
@@ -17,7 +23,8 @@ class NamingTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.cfg = self.root / "config.toml"
-        self.cfg.write_text('[providers]\ntmdb_token="NEVER_PRINT"\ntvdb_pin="NO_PIN_IN_LOGS"\n')
+        self.credentials = synthetic_credentials()
+        self.cfg.write_text("[providers]\n" + "".join(f'{k}="{v}"\n' for k, v in self.credentials.items()))
         self.eff = json.loads(self.cli("--print-effective-config", "--rename"))
 
     def cli(self, *args, exitcode=0):
@@ -27,9 +34,15 @@ class NamingTests(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(out):
             rc = app.main()
             self.assertEqual(rc, exitcode, out.getvalue())
-            self.assertNotIn("NEVER_PRINT", out.getvalue())
-            self.assertNotIn("NO_PIN_IN_LOGS", out.getvalue())
+            for value in self.credentials.values():
+                self.assertNotIn(value, out.getvalue())
             return out.getvalue()
+
+    def test_release_template_has_only_empty_provider_settings(self):
+        template = Path(__file__).with_name("config.example.toml")
+        providers = tomllib.loads(template.read_text())["providers"]
+        self.assertEqual(set(providers), set(self.credentials))
+        self.assertTrue(all(value == "" for value in providers.values()))
 
     def test_examples(self):
         for src, expected in {
@@ -103,7 +116,8 @@ class CatalogTests(unittest.TestCase):
         self.addCleanup(env.stop)
         self.movie = app.identify(Path("Blue.Fox.2026.mkv"))
         self.episode = app.identify(Path("XYZ.2026.S01E08.mkv"))
-        self.catalog = app.Catalog({"tmdb_token": "token", "tvdb_key": "key", "tvdb_pin": "pin"})
+        self.credentials = synthetic_credentials()
+        self.catalog = app.Catalog(self.credentials)
 
     def test_bad_credentials_are_redacted(self):
         def denied(*args, **kwargs):
@@ -137,7 +151,7 @@ class CatalogTests(unittest.TestCase):
 
     def test_movie_translation_credits_and_artwork(self):
         def fake(url, token):
-            self.assertEqual(token, "token")
+            self.assertEqual(token, self.credentials["tmdb_token"])
             if "search/movie" in url:
                 return {"results": [{"id": 14, "original_title": "Blue Fox", "release_date": "2026-03-04"},
                                     {"id": 19, "title": "Blue Fox", "release_date": "1980"}]}
@@ -157,11 +171,12 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(data["rating"], ("fr", "12"))
 
     def test_tvdb_identity_translation_and_series_cache(self):
+        session = secrets.token_hex(16)
         def fake(url, token=None, body=None):
             if url.endswith("/login"):
-                self.assertEqual(body, {"apikey": "key", "pin": "pin"})
-                return {"data": {"token": "session"}}
-            self.assertEqual(token, "session")
+                self.assertEqual(body, {"apikey": self.credentials["tvdb_key"], "pin": self.credentials["tvdb_pin"]})
+                return {"data": {"token": session}}
+            self.assertEqual(token, session)
             def translations(name):
                 return {"nameTranslations": [{"language": "fra", "name": name}],
                         "overviewTranslations": [{"language": "eng", "overview": "Synopsis"}]}

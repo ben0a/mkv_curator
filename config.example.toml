@@ -39,10 +39,11 @@ mp4_chapters = "drop"   # keep | drop
 map_metadata = false
 
 [providers]
-# Set these only in your private config, or use the environment names below.
-# tmdb_token = ""   # TMDB_TOKEN for movies and fallback TV lookup
-# tvdb_key = ""     # TVDB_API_KEY for episodes
-# tvdb_pin = ""     # TVDB_PIN only for subscriber-supported access
+# Fill these only in ~/.config/mkv_curator/config.toml. Never commit credentials.
+# See the README under One-time provider setup. TMDB alone covers movies and TV.
+tmdb_token = ""    # TMDB API Read Access Token, or set TMDB_TOKEN
+tvdb_key = ""      # Optional TheTVDB v4 project key, or set TVDB_API_KEY
+tvdb_pin = ""      # Only for subscriber-supported keys, or set TVDB_PIN
 
 [report]
 tui = true           # true for TUI dashboard (default), set to false or use --plain for legacy output

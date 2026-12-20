@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import secrets
 import signal
 import subprocess
 import sys
@@ -147,7 +148,8 @@ class MediaTests(unittest.TestCase):
 
         poster = subprocess.check_output(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=96x128",
                                           "-frames:v", "1", "-f", "image2pipe", "-vcodec", "mjpeg", "-"])
-        self.config.write_text('[providers]\ntmdb_token="TEST_CREDENTIAL"\ntvdb_key="PRIVATE_TEST_KEY"\n')
+        credentials = {name: secrets.token_hex(16) for name in ("tmdb_token", "tvdb_key", "tvdb_pin")}
+        self.config.write_text("[providers]\n" + "".join(f'{k}="{v}"\n' for k, v in credentials.items()))
         sub = self.root / "episode.srt"
         sub.write_text("1\n00:00:00,000 --> 00:00:00,500\nBonjour\n")
         ffmpeg("-f", "lavfi", "-i", "testsrc2=s=640x360:r=24:d=1",
@@ -163,7 +165,7 @@ class MediaTests(unittest.TestCase):
             if image:
                 return poster
             if "/login" in url:
-                return {"data": {"token": "fake"}}
+                return {"data": {"token": secrets.token_hex(16)}}
             if "thetvdb.com" in url:
                 if "search?" in url:
                     return {"data": [{"name": "XYZ", "year": 2026, "tvdb_id": "42"}]}
@@ -214,8 +216,8 @@ class MediaTests(unittest.TestCase):
                              ["Français · Stéréo", "Français · 5.1"])
             self.assertEqual(sum(s["codec_type"] == "subtitle" for s in streams), 1)
         for path in self.root.glob("*.json*"):
-            self.assertNotIn("TEST_CREDENTIAL", path.read_text())
-            self.assertNotIn("PRIVATE_TEST_KEY", path.read_text())
+            for value in credentials.values():
+                self.assertNotIn(value, path.read_text())
         state = app.read_state(app.state_file(self.root))["files"]
         self.assertEqual(state[str(episode)]["provider"], "TheTVDB")
         self.assertTrue(state[str(movie)]["artwork"])
