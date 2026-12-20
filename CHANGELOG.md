@@ -2,12 +2,21 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [1.2] - 2026-12-20
+
+### Changed
+
+- Resolve FFmpeg and FFprobe through CLI overrides, configuration and PATH, in that order (#45).
+- Normalize French and English aliases, preserve VFQ policies and reject unsupported language settings (#44).
+- Include failed stages and bounded FFmpeg diagnostics in reports and stop active encodes on interruption (#43).
 
 ### Fixed
 
-- Convert MP4/M4V `mov_text` subtitles in a fast remux stage after video/audio encoding, with an FFmpeg interleave guard, so sparse forced-subtitle gaps do not truncate audio streams.
-- Validate final output audio/video durations before marking a conversion done.
+- Preserve completed state, protect unknown destinations and rebuild missing files on resume (#38).
+- Validate individual audio tracks and selected subtitles before atomically publishing converted media (#39, #40).
+- Preserve SDR colors when selecting 10-bit HEVC and carry color tags on frames for FFmpeg 9 (#41).
+- Keep both dry-run interfaces read-only and treat intentional Dolby Vision skips consistently (#42).
+- Convert MP4/M4V `mov_text` subtitles in a fast remux stage after video/audio encoding, with an FFmpeg interleave guard, so sparse forced-subtitle gaps do not truncate audio streams (#37).
 
 ## [1.1] - 2026-07-26
 

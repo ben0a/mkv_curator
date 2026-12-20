@@ -6,9 +6,8 @@
 
 import argparse
 import json
-import os
 import math
-from collections import deque
+import os
 import re
 import shutil
 import signal
@@ -17,12 +16,13 @@ import sys
 import tempfile
 import threading
 import time
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 APP_NAME = "mkv_curator"
-APP_VERSION = "1.1"
+APP_VERSION = "1.2"
 DEFAULT_CONFIG_PATH = Path.home() / ".config" / APP_NAME / "config.toml"
 TEXT_SUB_CODECS = {"subrip", "srt", "ass", "ssa", "webvtt", "text", "mov_text"}
 BITMAP_SUB_CODECS = {"hdmv_pgs_subtitle", "pgs", "dvd_subtitle", "xsub", "dvb_subtitle"}

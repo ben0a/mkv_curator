@@ -1,4 +1,5 @@
-# mkv_curator v1.1 default config
+# mkv_curator v1.2 default config
+# Audio and subtitle aliases: fra/fre/fr, eng/en, vfq (French with regional fallback).
 
 [paths]
 # output_dir = "/path/to/output"  # defaults to the input location

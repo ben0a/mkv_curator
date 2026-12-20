@@ -15,7 +15,7 @@ Main goals:
 
 ## Current Video Policy
 
-Default encoding policy in `v1.1`:
+Default encoding policy in `v1.2`
 
 | Source type | Default action |
 |---|---|
@@ -25,6 +25,8 @@ Default encoding policy in `v1.1`:
 | Other HDR with Dolby Vision | `videotoolbox_10bit` (Configurable to `libx265_10bit` or `skip`) |
 
 Dolby Vision Profile 5 streams with compatibility id 0 do not contain a normal HDR10-compatible base layer. `mkv_curator` automatically applies FFmpeg `libplacebo=apply_dolbyvision=1` before encoding these files to HDR10-signaled HEVC. You can still set DOVI files to `skip` in the config if you prefer to review them manually.
+
+Selecting a 10-bit encoder for SDR keeps SDR signaling. Missing SDR color fields default to BT.709. HDR10 uses BT.2020 and PQ.
 
 ## Quality Tuning for SDR
 
@@ -108,9 +110,10 @@ cd mkv_curator
 
 # Recommended: setup the default config folder
 mkdir -p ~/.config/mkv_curator
-cp config.example.toml ~/.config/mkv_curator/config.toml
+cp -n config.example.toml ~/.config/mkv_curator/config.toml
 ```
-If you prefer not to use the default config location, pass a custom file using the --config flag.
+
+You can also pass a custom file with `--config`. The app checks `--ffmpeg-bin` and `--ffprobe-bin` first, then the matching `[paths]` settings, then `ffmpeg` and `ffprobe` on PATH. When upgrading, remove obsolete binary paths or replace them with working executables. Existing state files remain readable.
 
 ## Quick start
 
@@ -119,7 +122,7 @@ Convert a single file:
 uv run mkv_curator.py --input "/path/to/movie.mkv"
 ```
 
-Dry-run a single file (shows planned FFmpeg commands without executing):
+Preview a single file. Add `--plain` to see the planned FFmpeg commands.
 ```
 uv run mkv_curator.py --input "/path/to/movie.mkv" --dry-run
 ```
@@ -159,9 +162,9 @@ As each file completes, a clean success line is printed to your terminal history
 
 ## Dry-Run Mode
 
-When launched with `--dry-run`, `mkv_curator` performs a complete technical analysis of your input without modifying any files. This mode is the best way to verify your configuration before starting a long batch:
+Both dashboard and plain dry-runs leave output directories, state, logs and reports untouched. Add `--resume` to preview a retry. The plain preview uses `<temporary>` for the working directory that a real conversion creates.
 
-1. **Synchronous Analysis**: The script scans all files using `ffprobe` to determine the correct encoding strategy.
+1. **Synchronous analysis** uses `ffprobe` for files that need conversion.
 2. **Grouped Summary**: Totals are displayed at the top, grouped by classification (SDR, HDR, Dolby Vision).
 3. **Detailed Recap Table**: A comprehensive table is rendered showing:
     - **File Name**
@@ -174,12 +177,13 @@ The resulting table is natively scrollable using your terminal's normal scrollba
 
 ## Interrupt & Resume
 
-Long-running batches can be safely interrupted at any time using `Ctrl+C`. 
+Press `Ctrl+C` to stop the active encoder and exit with code 130. Rerun the same command with `--resume` to restart incomplete files from the beginning.
 
-To pick up where you left off, simply run the same command with the `--resume` flag. The script will:
-- Skip files that were successfully completed.
-- Retry incomplete files from the beginning, overwriting any incomplete output.
-- Continue with the rest of the queue.
+- Normal runs skip existing outputs without changing their saved completion status.
+- Resume recreates missing files. It protects completed and untracked outputs and only replaces an existing file for a matching incomplete job. Version 1.2 also checks whether that file changed since the failed attempt. Older state records only identify the source, destination and job status.
+- Encoding and subtitle remuxing use a temporary directory beside the destination. Allow space for both intermediate files when keeping subtitles. The final file replaces the destination only after verification.
+
+The app checks for one video stream, the selected audio languages and channel counts, and the planned `mov_text` tracks. Each video and audio stream must have a positive duration. For source tracks over 60 seconds, a shortfall exceeding both 30 seconds and 5% fails validation. The source container duration is used when track timing is unavailable. A file with no selected audio is allowed with a warning.
 
 ## Stream Selection Rules (Default)
 
@@ -188,6 +192,10 @@ By default, `mkv_curator` is highly opinionated:
 - **Subtitles**: Keeps only French and English text subtitles (SRT, ASS). Drops bitmap subtitles (PGS, VobSub) to avoid burn-in. Excludes SDH/HI unless enabled. When subtitles are converted to MP4/M4V `mov_text`, `mkv_curator` encodes video/audio first, then does a fast subtitle remux with FFmpeg `-max_interleave_delta 100000` to preserve curated stream metadata while avoiding sparse forced-subtitle gaps truncating audio streams.
 - **Chapters**: MP4 chapters are dropped by default to prevent unwanted `bin_data` streams.
 
+### Language settings
+
+Use `keep_languages` in the audio and subtitle sections, or pass comma-separated values to `--keep-audio-langs` and `--keep-sub-langs`. The app accepts French (`fr`, `fre`, `fra`) and English (`en`, `eng`) regardless of case, removes duplicates and writes `fra` or `eng`. Unsupported settings exit with code 2 before conversion. Unselected source languages are ignored.
+
 ### VFQ Policy
 
 For French content with regional labels, you can configure the VFQ policy:
@@ -195,7 +203,8 @@ For French content with regional labels, you can configure the VFQ policy:
 - `vfq_policy = "allow"`: VFQ-labeled French tracks are accepted.
 - `vfq_policy = "prefer_non_vfq"`: prefer clean French; fallback to VFQ only if needed.
 
-If `keep_languages` contains `vfq`, the policy auto-upgrades to `prefer_non_vfq`. 
+The `vfq` alias selects French and changes the default exclusion to `prefer_non_vfq`. An explicit `allow` remains in effect.
+
 ## Output & Reporting
 
 A typical run generates:
@@ -205,3 +214,19 @@ A typical run generates:
 - mkv_curator_report.json & mkv_curator_report.jsonl (final summary of the batch).
 
 The JSON reports contain per-file metadata (source, output, detected class like hdr_4k_dovi, chosen policy, conversion status, output size, elapsed time, and warnings) making it easy to parse the results later with other tools.
+
+Failure reports include the stage and a bounded tail of FFmpeg diagnostics. Intentional skips succeed. Conversion or probe failures exit with code 1.
+
+## Testing
+
+Run the fast tests with Python 3.11 or newer and uv.
+
+```sh
+uv run --no-project --with 'rich>=13.9.0' python -m unittest
+```
+
+The optional macOS checks generate disposable media and exercise VideoToolbox, x265, sparse subtitles, failed remuxes, Ctrl+C and the libplacebo runtime. They need FFmpeg with libx264, libx265 and libplacebo, FFprobe, MoltenVK and `pgrep`. They do not measure the visual fidelity of Dolby Vision footage.
+
+```sh
+uv run --no-project --with 'rich>=13.9.0' python -m unittest -v media_checks
+```
