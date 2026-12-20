@@ -7,6 +7,8 @@
 import argparse
 import json
 import os
+import math
+from collections import deque
 import re
 import shutil
 import signal
@@ -26,11 +28,6 @@ TEXT_SUB_CODECS = {"subrip", "srt", "ass", "ssa", "webvtt", "text", "mov_text"}
 BITMAP_SUB_CODECS = {"hdmv_pgs_subtitle", "pgs", "dvd_subtitle", "xsub", "dvb_subtitle"}
 MOV_TEXT_MAX_INTERLEAVE_DELTA_US = "100000"
 INTERRUPTED = False
-CURRENT_SRC: Optional[str] = None
-CURRENT_DST: Optional[str] = None
-CURRENT_PROC: Optional[subprocess.Popen] = None
-CURRENT_STATE_PATH: Optional[Path] = None
-CURRENT_LOG_PATH: Optional[Path] = None
 LIBPLACEBO_CHECK_RESULT: Optional[bool] = None
 LIBPLACEBO_CHECK_ERROR: Optional[str] = None
 DOVI_PROFILE5_CONVERSION = "libplacebo_apply_dolbyvision"
@@ -486,6 +483,14 @@ def write_state(path: Path, state: Dict[str, Any]) -> None:
             pending.unlink(missing_ok=True)
 
 
+def destination_id(dst: Path):
+    try:
+        info = dst.lstat()
+        return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
+    except FileNotFoundError:
+        return None
+
+
 def skip_existing(src: Path, dst: Path, resume: bool, previous: dict) -> bool:
     if dst.is_symlink():
         return True
@@ -494,7 +499,8 @@ def skip_existing(src: Path, dst: Path, resume: bool, previous: dict) -> bool:
     entry = previous.get(str(src), {})
     retryable = {FileState.RUNNING, FileState.PAUSED, FileState.FAILED, "interrupted"}
     return not (resume and entry.get("dst") == str(dst) and entry.get("status") in retryable
-                and entry.get("retry_existing", True) and dst.is_file() and not dst.samefile(src))
+                and dst.is_file() and not dst.samefile(src)
+                and ("previous_output" not in entry or entry["previous_output"] == destination_id(dst)))
 
 
 def append_log(path: Path, event: Dict[str, Any]) -> None:
@@ -586,27 +592,23 @@ def has_output_subtitles(plan: Dict[str, Any]) -> bool:
     return any(plan["subs"][lang] for lang in ["fra", "eng"])
 
 
+def planned_audio(plan: dict, eff: dict):
+    for lang in ("fra", "eng"):
+        stream = plan["audio"][lang]
+        if stream:
+            yield lang, stream, 2
+            channels = int(stream.get("channels") or 0)
+            if eff["audio_mode"] == "stereo_plus_multichannel" and channels >= 6:
+                yield lang, stream, 8 if channels >= 8 else 6
+
+
 def append_audio_metadata_args(cmd: List[str], plan: Dict[str, Any], eff: Dict[str, Any]) -> None:
-    out_a = 0
-    for lang in ["fra", "eng"]:
-        s = plan["audio"][lang]
-        if not s:
-            continue
-        ch = int(s.get("channels", 0) or 0)
+    for i, (lang, _, channels) in enumerate(planned_audio(plan, eff)):
         cmd += [
-            f"-metadata:s:a:{out_a}", f"language={lang}",
-            f"-metadata:s:a:{out_a}", f"title={audio_title(lang, True, 2)}",
-            f"-disposition:a:{out_a}", "default" if out_a == 0 else "0",
+            f"-metadata:s:a:{i}", f"language={lang}",
+            f"-metadata:s:a:{i}", f"title={audio_title(lang, channels == 2, channels)}",
+            f"-disposition:a:{i}", "default" if i == 0 else "0",
         ]
-        out_a += 1
-        if eff["audio_mode"] == "stereo_plus_multichannel" and ch >= 6:
-            out_ch = "8" if ch >= 8 else "6"
-            cmd += [
-                f"-metadata:s:a:{out_a}", f"language={lang}",
-                f"-metadata:s:a:{out_a}", f"title={audio_title(lang, False, int(out_ch))}",
-                f"-disposition:a:{out_a}", "0",
-            ]
-            out_a += 1
 
 
 def build_cmd(ffmpeg_bin: str, src: Path, dst: Path, plan: Dict[str, Any], audio_codec: str, eff: Dict[str, Any],
@@ -624,24 +626,11 @@ def build_cmd(ffmpeg_bin: str, src: Path, dst: Path, plan: Dict[str, Any], audio
         cmd += ["-map_metadata", "0"]
     else:
         cmd += ["-map_metadata", "-1"]
-    out_a = 0
-    for lang in ["fra", "eng"]:
-        s = plan["audio"][lang]
-        if not s:
-            continue
-        idx = int(s["index"]); ch = int(s.get("channels", 0) or 0)
-        cmd += ["-map", f"0:{idx}"]
-        cmd += [f"-c:a:{out_a}", audio_codec, f"-ac:a:{out_a}", "2", f"-ar:a:{out_a}", "48000", f"-b:a:{out_a}", "160k"]
-        cmd += [f"-metadata:s:a:{out_a}", f"language={lang}", f"-metadata:s:a:{out_a}", f"title={audio_title(lang, True, 2)}"]
-        cmd += [f"-disposition:a:{out_a}", "default" if out_a == 0 else "0"]
-        out_a += 1
-        if eff["audio_mode"] == "stereo_plus_multichannel" and ch >= 6:
-            out_ch = "8" if ch >= 8 else "6"; bitrate = "640k" if out_ch == "8" else "384k"
-            cmd += ["-map", f"0:{idx}"]
-            cmd += [f"-c:a:{out_a}", audio_codec, f"-ac:a:{out_a}", out_ch, f"-ar:a:{out_a}", "48000", f"-b:a:{out_a}", bitrate]
-            cmd += [f"-metadata:s:a:{out_a}", f"language={lang}", f"-metadata:s:a:{out_a}", f"title={audio_title(lang, False, int(out_ch))}"]
-            cmd += [f"-disposition:a:{out_a}", "0"]
-            out_a += 1
+    for i, (_, stream, channels) in enumerate(planned_audio(plan, eff)):
+        bitrate = {2: "160k", 6: "384k", 8: "640k"}[channels]
+        cmd += ["-map", f"0:{int(stream['index'])}", f"-c:a:{i}", audio_codec,
+                f"-ac:a:{i}", str(channels), f"-ar:a:{i}", "48000", f"-b:a:{i}", bitrate]
+    append_audio_metadata_args(cmd, plan, eff)
     if include_subtitles:
         out_s = 0
         for lang in ["fra", "eng"]:
@@ -815,119 +804,96 @@ def parse_progress_line(line: str, progress: ConversionProgress) -> None:
     if m:
         progress.speed = float(m.group(1))
 
-def _read_ffmpeg_stderr(rd_fd: int, progress: ConversionProgress,
-                         on_progress: Optional[Callable], pause_event: threading.Event) -> None:
-    """Background thread that reads FFmpeg stderr and fires progress callbacks."""
-    import os
-    buf = b""
-    try:
-        while True:
-            chunk = os.read(rd_fd, 65536)
-            if not chunk:
-                break
-            buf += chunk.replace(b"\r", b"\n")
-            while b"\n" in buf:
-                line_bytes, buf = buf.split(b"\n", 1)
+def _run_ffmpeg_command(cmd: List[str], progress: ConversionProgress, on_progress: Optional[Callable]):
+    diagnostics = deque(maxlen=20)
+
+    def drain(stderr):
+        for line in stderr:
+            if "frame=" in line and "time=" in line:
                 try:
-                    line = line_bytes.decode("utf-8", errors="replace")
-                except Exception:
-                    continue
-                if "frame=" in line and "fps=" in line and "time=" in line:
                     parse_progress_line(line, progress)
                     if on_progress:
-                        while pause_event.is_set():
-                            time.sleep(0.1)
                         on_progress(progress)
+                except Exception as exc:
+                    # Keep draining even when the terminal renderer fails.
+                    diagnostics.append(f"progress: {exc}"[-500:])
+            elif line.strip():
+                diagnostics.append(line.strip()[-500:])
 
-                # Still write line to /dev/null (we don't want it cluttering the TUI)
-    except OSError:
-        pass
-    except Exception:
-        import traceback
-        traceback.print_exc(file=sys.stderr)
-
-def _run_ffmpeg_command(cmd: List[str], progress: ConversionProgress, on_progress: Optional[Callable],
-                        pause_event: Optional[threading.Event], sfile: Path, src: Path, dst: Path) -> int:
-    global CURRENT_PROC
-
-    stderr_target = subprocess.PIPE if on_progress else subprocess.DEVNULL
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=stderr_target)
-    CURRENT_PROC = proc
-
-    reader_thread = None
-    if on_progress:
-        pipe_fd = proc.stderr.fileno() if proc.stderr else -1
-        reader_thread = threading.Thread(
-            target=_read_ffmpeg_stderr,
-            args=(pipe_fd, progress, on_progress, pause_event or threading.Event()),
-            daemon=True)
-        reader_thread.start()
-
-    check_interval = 0.25
-    while proc.poll() is None:
-        time.sleep(check_interval)
-        if pause_event and pause_event.is_set():
-            if proc.poll() is None:
+    with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.PIPE, text=True, errors="replace") as proc:
+        reader = threading.Thread(target=drain, args=(proc.stderr,))
+        reader.start()
+        while proc.poll() is None:
+            if INTERRUPTED:
+                proc.terminate()
                 try:
-                    os.kill(proc.pid, signal.SIGSTOP)
-                except Exception:
-                    pass
-                update_file_state(sfile, src, dst, FileState.PAUSED)
-        else:
-            if proc.poll() is None:
-                try:
-                    os.kill(proc.pid, signal.SIGCONT)
-                except Exception:
-                    pass
-
-    rc = proc.returncode or 0
-    CURRENT_PROC = None
-
-    if reader_thread:
-        reader_thread.join(timeout=2)
-
-    return rc
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                break
+            time.sleep(0.1)
+        reader.join()
+        return proc.returncode, "\n".join(diagnostics)
 
 
 def _duration_seconds(value: Any) -> Optional[float]:
     try:
-        if value is None:
-            return None
-        return float(value)
+        duration = parse_time_str(value) if isinstance(value, str) and ":" in value else float(value)
+        return duration if math.isfinite(duration) and duration > 0 else None
     except (TypeError, ValueError):
         return None
 
 
-def output_duration_error(src_meta: Dict[str, Any], out_meta: Dict[str, Any]) -> Optional[str]:
-    source_duration = _duration_seconds((src_meta.get("format") or {}).get("duration"))
-    if not source_duration or source_duration <= 60:
-        return None
-
+def output_duration_error(src_meta: dict, out_meta: dict, plan=None, eff=None) -> Optional[str]:
+    fallback = _duration_seconds((src_meta.get("format") or {}).get("duration"))
     streams = out_meta.get("streams", [])
-    for codec_type in ["video", "audio"]:
-        durations = [
-            d for d in (_duration_seconds(s.get("duration")) for s in streams if s.get("codec_type") == codec_type)
-            if d is not None
-        ]
-        if not durations:
-            continue
-        longest = max(durations)
-        if source_duration - longest > 30 and longest < source_duration * 0.95:
-            return f"output {codec_type} duration {longest:.2f}s is shorter than source {source_duration:.2f}s"
+    video = [s for s in streams if s.get("codec_type") == "video"]
+    audio = [s for s in streams if s.get("codec_type") == "audio"]
+    if len(video) != 1:
+        return f"expected one video stream, found {len(video)}"
+    pairs = [(video[0], plan["video"] if plan else {})]
+    if plan is not None:
+        expected = list(planned_audio(plan, eff))
+        if len(audio) != len(expected):
+            return f"expected {len(expected)} audio streams, found {len(audio)}"
+        for i, (out, (lang, source, channels)) in enumerate(zip(audio, expected)):
+            if tags_of(out).get("language") != lang or out.get("channels") != channels:
+                return f"audio {i} expected {lang} {channels}ch, found {tags_of(out).get('language')} {out.get('channels')}ch"
+            pairs.append((out, source))
+        expected_subs = [lang for lang in ("fra", "eng") for _ in plan["subs"][lang]]
+        subs = [s for s in streams if s.get("codec_type") == "subtitle"]
+        if [tags_of(s).get("language") for s in subs] != expected_subs or any(
+                s.get("codec_name") != "mov_text" for s in subs):
+            return f"expected mov_text subtitle tracks {expected_subs}, found {[tags_of(s).get('language') for s in subs]}"
+    else:
+        pairs.extend((out, {}) for out in audio)
+
+    for i, (out, source) in enumerate(pairs):
+        target = (_duration_seconds(source.get("duration"))
+                  or _duration_seconds(tags_of(source).get("DURATION")) or fallback)
+        actual = _duration_seconds(out.get("duration"))
+        if actual is None:
+            return f"missing output {out['codec_type']} duration for stream {i}"
+        if target and target > 60 and target - actual > 30 and actual < target * 0.95:
+            return f"output {out['codec_type']} duration {actual:.2f}s for stream {i} is shorter than source {target:.2f}s"
     return None
 
 
 def convert_one(src: Path, dst: Path, eff: Dict[str, Any], audio_codec: str,
                 sfile: Path, lfile: Path,
                 on_progress: Optional[Callable] = None,
-                pause_event: Optional[threading.Event] = None,
                 meta: Optional[Dict[str, Any]] = None,
                 plan: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Process single MKV file. Returns result dict."""
     started = time.time()
     row: Dict[str, Any] = {"src": str(src), "ts_start": now_iso(), "dst": str(dst)}
     progress = ConversionProgress()
-    temp_paths: List[Path] = []
+    previous_output = destination_id(dst)
+    stage = "planning"
+    if previous_output and skip_existing(src, dst, eff["resume"], read_state(sfile)["files"]):
+        return {**row, "status": FileState.SKIPPED_EXISTS}
 
     try:
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -962,107 +928,71 @@ def convert_one(src: Path, dst: Path, eff: Dict[str, Any], audio_codec: str,
         if needs_libplacebo_dovi_conversion(plan):
             ensure_libplacebo_available(eff["ffmpeg_bin"])
 
-        commands = build_conversion_commands(eff["ffmpeg_bin"], src, dst, plan, audio_codec, eff)
-        if has_output_subtitles(plan):
-            temp_paths = temp_output_paths(dst)
-            for tmp in temp_paths:
-                if tmp.exists():
-                    tmp.unlink()
+        with tempfile.TemporaryDirectory(dir=dst.parent, prefix=".mkv_curator-") as work:
+            commands = build_conversion_commands(eff["ffmpeg_bin"], src, Path(work) / "output.m4v",
+                                                 plan, audio_codec, eff)
+            row["commands"] = [{"stage": c["stage"], "argv": c["argv"]} for c in commands]
+            append_log(lfile, {"event": "planned", **row})
+            update_file_state(sfile, src, dst, FileState.RUNNING, {"previous_output": previous_output})
+            append_log(lfile, {"event": "running", "src": str(src), "dst": str(dst),
+                               "command_count": len(commands)})
 
-        row["commands"] = [{"stage": c["stage"], "argv": c["argv"]} for c in commands]
-        append_log(lfile, {"event": "planned", "src": str(src), "dst": str(dst),
-                           "classification": plan["classification"], "encoder_key": plan["encoder_key"],
-                           "dovi_profile": plan.get("dovi_profile"),
-                           "dovi_compatibility_id": plan.get("dovi_compatibility_id"),
-                           "dovi_conversion": plan.get("dovi_conversion"),
-                           "commands": row["commands"]})
-        update_file_state(sfile, src, dst, FileState.RUNNING)
-        append_log(lfile, {"event": "running", "src": str(src), "dst": str(dst),
-                           "command_count": len(commands)})
+            for i, command in enumerate(commands):
+                stage = command["stage"]
+                if INTERRUPTED:
+                    raise InterruptedError("Interrupted")
+                append_log(lfile, {"event": "stage_running", "stage": stage, "src": str(src),
+                                   "dst": str(command["output"]), "argv": command["argv"]})
+                rc, detail = _run_ffmpeg_command(command["argv"], ConversionProgress() if i else progress,
+                                                 None if i else on_progress)
+                if INTERRUPTED:
+                    raise InterruptedError("Interrupted")
+                if rc:
+                    row["returncode"] = rc
+                    raise RuntimeError(f"{stage} failed (exit {rc}): {detail}")
 
-        global CURRENT_SRC, CURRENT_DST, CURRENT_PROC, CURRENT_STATE_PATH, CURRENT_LOG_PATH
-        CURRENT_SRC = str(src); CURRENT_DST = str(dst)
-        CURRENT_STATE_PATH = sfile; CURRENT_LOG_PATH = lfile
+            stage = "validation"
+            candidate = commands[-1]["output"]
+            probe_out = ffprobe_json(eff["ffprobe_bin"], candidate)
+            error = output_duration_error(meta, probe_out, plan, eff)
+            if error:
+                raise RuntimeError(error)
+            warnings = []
+            if not any(plan["audio"].values()):
+                warnings.append("no selected audio streams, output is silent")
+            if any(s.get("codec_type") == "data" for s in probe_out.get("streams", [])):
+                warnings.append("output still has data stream")
+            if warnings:
+                row["warning"] = ", ".join(warnings)
 
-        for index, command in enumerate(commands):
-            stage_progress = progress if index == 0 else ConversionProgress()
-            stage_on_progress = on_progress if index == 0 else None
-            append_log(lfile, {"event": "stage_running", "stage": command["stage"],
-                               "src": str(src), "dst": str(command["output"]),
-                               "argv": command["argv"]})
-            rc = _run_ffmpeg_command(command["argv"], stage_progress, stage_on_progress,
-                                     pause_event if index == 0 else None, sfile, src, dst)
-
+            stage = "publish"
             if INTERRUPTED:
-                row["status"] = "interrupted"
-                update_file_state(sfile, src, dst, "interrupted")
-                return row
-
-            if rc != 0:
-                row.update({"status": FileState.FAILED, "returncode": rc, "failed_stage": command["stage"]})
-                update_file_state(sfile, src, dst, FileState.FAILED,
-                                  {"returncode": rc, "failed_stage": command["stage"]})
-                append_log(lfile, {"event": "failed", "src": str(src), "dst": str(dst),
-                                   "returncode": rc, "failed_stage": command["stage"]})
-                row["elapsed_sec"] = round(time.time() - started, 2)
-                row["ts_end"] = now_iso()
-                return row
-
-        if has_output_subtitles(plan):
-            os.replace(temp_paths[-1], dst)
-
-        probe_out = ffprobe_json(eff["ffprobe_bin"], dst)
-        duration_error = output_duration_error(meta, probe_out)
-        if duration_error:
-            row.update({"status": FileState.FAILED, "error": duration_error,
-                        "output_size_mb": sizeof_mb(dst),
-                        "frames_encoded": progress.frame, "avg_speed": round(progress.speed, 2)})
-            update_file_state(sfile, src, dst, FileState.FAILED, {"error": duration_error})
-            append_log(lfile, {"event": "validation_failed", "src": str(src), "dst": str(dst),
-                               "error": duration_error})
-        else:
-            row.update({"status": FileState.DONE, "output_size_mb": sizeof_mb(dst),
-                        "frames_encoded": progress.frame, "avg_speed": round(progress.speed, 2)})
-            has_data_stream = any(s.get("codec_type") == "data" for s in probe_out.get("streams", []))
-            if has_data_stream:
-                row["warning"] = "output still has data stream"
-            update_file_state(sfile, src, dst, FileState.DONE)
-            append_log(lfile, {"event": "done", "src": str(src), "dst": str(dst),
-                               "warning": row.get("warning"),
-                               "dovi_conversion": plan.get("dovi_conversion")})
-
-        for tmp in temp_paths[:-1]:
-            if tmp.exists():
-                tmp.unlink()
-
-        row["elapsed_sec"] = round(time.time() - started, 2)
-        row["ts_end"] = now_iso()
-        return row
+                raise InterruptedError("Interrupted")
+            if destination_id(dst) != previous_output:
+                raise RuntimeError("destination changed during conversion")
+            os.replace(candidate, dst)
+            row.update(status=FileState.DONE, output_size_mb=sizeof_mb(dst),
+                       frames_encoded=progress.frame, avg_speed=round(progress.speed, 2))
 
     except Exception as exc:
-        for tmp in temp_paths:
-            try:
-                if tmp.exists():
-                    tmp.unlink()
-            except OSError:
-                pass
-        row.update({"status": FileState.FAILED, "error": str(exc),
-                    "elapsed_sec": round(time.time() - started, 2), "ts_end": now_iso()})
-        append_log(lfile, {"event": "error", "src": str(src), "error": str(exc)})
-        raise
+        status = "interrupted" if INTERRUPTED else FileState.FAILED
+        row.update(status=status, error=str(exc), failed_stage=stage)
+
+    row.update(elapsed_sec=round(time.time() - started, 2), ts_end=now_iso())
+    extra = {key: row[key] for key in ("error", "failed_stage", "returncode") if key in row}
+    if row["status"] != FileState.DONE:
+        extra["previous_output"] = previous_output
+    update_file_state(sfile, src, dst, row["status"], extra)
+    event = "validation_failed" if row.get("failed_stage") == "validation" and not INTERRUPTED else row["status"]
+    append_log(lfile, {"event": event, "src": str(src), "dst": str(dst), "warning": row.get("warning"),
+                       "dovi_conversion": plan.get("dovi_conversion") if plan else None, **extra})
+    return row
+
 
 def handle_interrupt(signum, frame):
-    global INTERRUPTED, CURRENT_PROC, CURRENT_SRC, CURRENT_DST, CURRENT_STATE_PATH, CURRENT_LOG_PATH
+    global INTERRUPTED
     INTERRUPTED = True
-    if CURRENT_STATE_PATH and CURRENT_SRC and CURRENT_DST:
-        update_file_state(CURRENT_STATE_PATH, Path(CURRENT_SRC), Path(CURRENT_DST), "interrupted")
-    if CURRENT_LOG_PATH and CURRENT_SRC and CURRENT_DST:
-        append_log(CURRENT_LOG_PATH, {"event": "interrupted", "src": CURRENT_SRC, "dst": CURRENT_DST})
-    if CURRENT_PROC and CURRENT_PROC.poll() is None:
-        try:
-            os.kill(CURRENT_PROC.pid, signal.SIGSTOP)
-        except Exception:
-            pass
+
 
 def sizeof_mb(path: Path) -> Optional[float]:
     return round(path.stat().st_size / (1024 * 1024), 2) if path.exists() else None
@@ -1373,6 +1303,7 @@ def run_conversion_dashboard(inp_root: Path, files: List[Path], output_dir: Opti
                 
                 if row.get("status") == FileState.FAILED:
                     failures += 1
+                    live.console.print(f"FAILED: {src.name}: {row['error']}", style="red", markup=False)
                 elif row.get("status") == FileState.DONE:
                     live.console.print(f"[green]DONE:[/] {src.name} -> {Path(dst).name}")
 
@@ -1490,7 +1421,7 @@ def main() -> int:
                     print("  SKIP: DOVI policy")
                     results.append({"src": str(src), "dst": str(dst), "status": FileState.SKIPPED_DOVI})
                     continue
-                commands = build_conversion_commands(eff["ffmpeg_bin"], src, dst, plan, args.audio_codec, eff)
+                commands = build_conversion_commands(eff["ffmpeg_bin"], src, dst.parent / "<temporary>" / "output.m4v", plan, args.audio_codec, eff)
                 print("  Planned commands:")
                 for command in commands:
                     print(f"   [{command['stage']}]", " ".join(command["argv"]))

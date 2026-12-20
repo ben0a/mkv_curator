@@ -84,3 +84,52 @@ class BatchTests(unittest.TestCase):
         self.meta = {"streams": []}
         for mode in ([], ["--plain"]):
             self.assertEqual(self.cli(*mode, "--dry-run"), 1)
+
+    def test_failed_validation_and_encoder_preserve_existing_output(self):
+        self.dst.write_bytes(b"old media")
+        app.update_file_state(self.state, self.src, self.dst, "interrupted")
+        def encode(argv, *_):
+            Path(argv[-1]).write_bytes(b"bad output")
+            return 0, ""
+        with patch.object(app, "_run_ffmpeg_command", side_effect=encode):
+            self.assertEqual(self.cli("--resume"), 1)
+        self.assertEqual(self.dst.read_bytes(), b"old media")
+        self.assertEqual(app.read_state(self.state)["files"][str(self.src)]["failed_stage"], "validation")
+        for mode in ([], ["--plain"]):
+            with patch.object(app, "_run_ffmpeg_command", return_value=(17, "bad encoder")):
+                self.assertEqual(self.cli("--resume", *mode), 1)
+                self.assertIn("bad encoder", self.output)
+            self.assertEqual(self.dst.read_bytes(), b"old media")
+            self.assertFalse(list(self.root.glob(".mkv_curator-*")))
+        self.dst.write_bytes(b"replacement from a different application")
+        with patch.object(app, "_run_ffmpeg_command") as runner:
+            self.assertEqual(self.cli("--resume"), 0)
+            runner.assert_not_called()
+
+    def test_diagnostics_are_bounded_and_drained(self):
+        cmd = [sys.executable, "-c", "import sys; print('details\\n' * 40000 + 'last error', file=sys.stderr); sys.exit(7)"]
+        code, tail = app._run_ffmpeg_command(cmd, app.ConversionProgress(), None)
+        self.assertEqual(code, 7)
+        self.assertIn("last error", tail)
+        self.assertLessEqual(len(tail.splitlines()), 20)
+
+    def test_validate_each_planned_track(self):
+        plan = {"video": {}, "audio": {"fra": {"channels": 8}, "eng": {"channels": 6}},
+                "subs": {"fra": [{}], "eng": []}}
+        eff = {"audio_mode": "stereo_plus_multichannel"}
+        video = {"codec_type": "video", "duration": "1000"}
+        sub = {"codec_type": "subtitle", "codec_name": "mov_text", "tags": {"language": "fra"}}
+        audio = [{"codec_type": "audio", "duration": "1000", "tags": {"language": lang}, "channels": channels}
+                 for lang, channels in [("fra", 2), ("fra", 8), ("eng", 2), ("eng", 6)]]
+        def validate(streams):
+            return app.output_duration_error({"format": {"duration": "1000"}}, {"streams": streams}, plan, eff)
+        tracks = [video, sub, *audio]
+        self.assertIsNone(validate(tracks))
+        for i in range(len(tracks)):
+            self.assertIsNotNone(validate(tracks[:i] + tracks[i+1:]))
+        self.assertIn("expected eng", validate(tracks[:-1] + [dict(audio[-1], channels=2)]))
+        for duration in ["N/A", "nan", "0", "100"]:
+            audio[-1]["duration"] = duration
+            self.assertIn("audio duration", validate(tracks))
+        plan["audio"]["eng"]["tags"] = {"DURATION": "00:01:40.000000000"}
+        self.assertIsNone(validate(tracks))
